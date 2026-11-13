@@ -483,14 +483,23 @@ class T9InputController(
     }
 
     /**
-     * 左选（partial commit）后刷新候选栏。
+     * 左选（partial commit）后把**剩余编码**写回引擎并刷新候选栏。
      *
-     * 只读引擎当前状态刷新，**不再把剩余数字取出来 setInput 塞回去**。
-     * 那是「无编码」方案时代的兜底回捞：引擎消费不干净时取出残留再重建组合，
-     * 在「原编码」方案下反而会造成编码重复消费 / 回捞。已整体移除。
+     * ⚠️ 这里必须 setInput(remaining)，不是可删的兜底：万象方案的
+     * `wanxiang.partial_commit` lua 处理器在局部提交后**故意保留完整编码**在引擎里
+     * （已消费部分只从 `remaining` 里扣掉、不从 preedit 里去掉），
+     * 不重写 input 的话 preedit 会把已选前缀一起回显，编码行出现「已选文本+完整编码」
+     * 的重复显示（用户口径里的「回捞」）。删除此段会让显示更糟，勿删。
      */
     fun forceSendToRime() {
-        enqueue { refreshOnBackground() }
+        enqueue {
+            val remaining = rimeEngine.t9GetRemainingDigits()
+            if (remaining.isNotEmpty()) {
+                // Directly set RIME input to remaining digits (bypass processKey/AppendDigit)
+                rimeEngine.setInput(remaining)
+            }
+            refreshOnBackground()
+        }
     }
 
     /**
