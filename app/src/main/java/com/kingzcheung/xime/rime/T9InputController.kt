@@ -394,12 +394,6 @@ class T9InputController(
             "T9 right-select: pinyin='${candidatePinyin ?: ""}' text='${candidateText ?: ""}' " +
                 "textLen=$candidateTextLength fullCommit=$isFullCommit leftoverInput='$cachedInput'"
         )
-        // workaround: C++ t9_processor 对 nv/lv 等两键单音节词误判为 partial commit，残留 1 位数字。
-        // 选单字后如果只剩 1 位残留，说明是误判，强制清空。
-        if (!isFullCommit && cachedInput.length == 1) {
-            clearAll()
-            return true
-        }
         return isFullCommit
     }
 
@@ -488,15 +482,15 @@ class T9InputController(
         }
     }
 
+    /**
+     * 左选（partial commit）后刷新候选栏。
+     *
+     * 只读引擎当前状态刷新，**不再把剩余数字取出来 setInput 塞回去**。
+     * 那是「无编码」方案时代的兜底回捞：引擎消费不干净时取出残留再重建组合，
+     * 在「原编码」方案下反而会造成编码重复消费 / 回捞。已整体移除。
+     */
     fun forceSendToRime() {
-        enqueue {
-            val remaining = rimeEngine.t9GetRemainingDigits()
-            if (remaining.isNotEmpty()) {
-                // Directly set RIME input to remaining digits (bypass processKey/AppendDigit)
-                rimeEngine.setInput(remaining)
-            }
-            refreshOnBackground()
-        }
+        enqueue { refreshOnBackground() }
     }
 
     /**
