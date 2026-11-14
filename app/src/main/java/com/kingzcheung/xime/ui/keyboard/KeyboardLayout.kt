@@ -183,6 +183,9 @@ fun KeyboardLayout(
     var landscapeSplitKeyboardEnabled by remember {
         mutableStateOf(SettingsPreferences.isLandscapeSplitKeyboardEnabled(context))
     }
+    var letterSizeLevel by remember(context) {
+        mutableIntStateOf(SettingsPreferences.getQwertyLetterSizeLevel(context))
+    }
 
     // 监听设置变化
     DisposableEffect(context) {
@@ -193,6 +196,8 @@ fun KeyboardLayout(
                     SettingsPreferences.KEY_LANDSCAPE_SPLIT_KEYBOARD_ENABLED ->
                         landscapeSplitKeyboardEnabled =
                             SettingsPreferences.isLandscapeSplitKeyboardEnabled(context)
+                    SettingsPreferences.KEY_QWERTY_LETTER_SIZE_LEVEL ->
+                        letterSizeLevel = SettingsPreferences.getQwertyLetterSizeLevel(context)
                 }
             }
         prefs.registerOnSharedPreferenceChangeListener(listener)
@@ -249,6 +254,7 @@ fun KeyboardLayout(
 
     CompositionLocalProvider(
         LocalKeyCornerRadius provides qwertyCornerRadius,
+        LocalQwertyLetterScale provides (SettingsPreferences.qwertyLetterSizePercent(letterSizeLevel) / 100f),
         // 键面提示档与主键盘同一规则（退格的「清空」等提示的放大倍率与画法）
         LocalSwipeHintCorner provides swipeHintCornerFor(isLandscape, tabletParams),
         // 平板键面提示统一放大（字母上标/退格"清空"等所有键组件一致），手机为 1f
@@ -1707,6 +1713,9 @@ private fun DummyBottomRow(
     }
 }
 
+/** 26 键字母字号档位缩放（80%~120%）；只在此文件内由字母键消费。 */
+private val LocalQwertyLetterScale = compositionLocalOf { 1f }
+
 @Composable
 private fun DummyKeyButton(
     backgroundColor: Color,
@@ -1785,6 +1794,15 @@ fun KeyboardRowWithConfig(
                 commitValue
             } else {
                 KeysConfigHelper.getKeyDisplayLabel(key, isAsciiMode)
+            }
+            // 只有「单字母键、且键面就是这一个字母」才吃字号档位；
+            // 功能键/数字键/长按提示一律 1f，避免九键与功能键被连带放大。
+            val labelScale = if (key.length == 1 && key[0].lowercaseChar() in 'a'..'z' &&
+                displayText.length == 1 && displayText[0].lowercaseChar() in 'a'..'z'
+            ) {
+                LocalQwertyLetterScale.current
+            } else {
+                1f
             }
             // tap 动作接线：非 COMMIT/SEND_RIME 的动作（复制/粘贴/面板切换等）走手势分发，
             // 其余沿用原有上屏路径（shift 大写与输入法组合语义不变）
@@ -1876,6 +1894,7 @@ fun KeyboardRowWithConfig(
                         onLongPressSelect = onLongPressSelect,
                         longPressItems = longPressLabels,
                         fontSize = config.fontSize,
+                        labelScale = labelScale,
                         swipeFontSize = config.swipeFontSize,
                         shadowEnabled = config.shadowEnabled,
                         shadowElevation = config.shadowElevation,
@@ -1905,6 +1924,7 @@ fun KeyboardRowWithConfig(
                     onLongPressSelect = onLongPressSelect,
                     longPressItems = longPressLabels,
                     fontSize = config.fontSize,
+                    labelScale = labelScale,
                     swipeFontSize = config.swipeFontSize,
                     shadowEnabled = config.shadowEnabled,
                     shadowElevation = config.shadowElevation,

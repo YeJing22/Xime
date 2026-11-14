@@ -563,6 +563,8 @@ fun SwipeableKeyButton(
      * [fontSize]/默认值固定。普通键保持 true。
      */
     adaptiveContentScale: Boolean = true,
+    /** 26 键字母字号档位缩放（80%~120%）。只由 26 键字母键传入，九键/功能键保持默认 1f。 */
+    labelScale: Float = 1f,
 ) {
     var isPressed by remember { mutableStateOf(false) }
     var dragOffsetY by remember { mutableStateOf(0f) }
@@ -972,7 +974,7 @@ fun SwipeableKeyButton(
                     Text(
                         text = text,
                         color = textColor,
-                        fontSize = ((if (fontSize != androidx.compose.ui.unit.TextUnit.Unspecified) fontSize.value else if (text.length > 2) 13f else 16f) * contentScale).sp,
+                        fontSize = ((if (fontSize != androidx.compose.ui.unit.TextUnit.Unspecified) fontSize.value else if (text.length > 2) 13f else 16f) * contentScale * labelScale).sp,
                         fontWeight = if (text.length > 2) FontWeight.Medium else FontWeight.Normal,
                         textAlign = TextAlign.Start,
                         maxLines = 1,
@@ -1048,7 +1050,7 @@ fun SwipeableKeyButton(
                     Text(
                         text = text,
                         color = textColor,
-                        fontSize = ((if (fontSize != androidx.compose.ui.unit.TextUnit.Unspecified) fontSize.value else if (text.length > 2) 14f else 18f) * contentScale).sp,
+                        fontSize = ((if (fontSize != androidx.compose.ui.unit.TextUnit.Unspecified) fontSize.value else if (text.length > 2) 14f else 18f) * contentScale * labelScale).sp,
                         // 平板大键（hintExtraScale > 1）单字母也用 Medium，避免大键面上 Normal 显细
                         fontWeight = if (text.length > 2 || hintExtraScale > 1f) FontWeight.Medium else FontWeight.Normal,
                         textAlign = TextAlign.Center,
@@ -1886,6 +1888,8 @@ fun SwipeableKeyButtonLandscape(
     shadowShapeRadius: Dp = 8.dp,
     /** 是否按按键实际高度自适应放大字号（跨行键传 false），语义同 [SwipeableKeyButton]。 */
     adaptiveContentScale: Boolean = true,
+    /** 26 键字母字号档位缩放，语义同 [SwipeableKeyButton]。 */
+    labelScale: Float = 1f,
 ) {
     var isPressed by remember { mutableStateOf(false) }
     var dragOffsetY by remember { mutableStateOf(0f) }
@@ -2244,7 +2248,7 @@ fun SwipeableKeyButtonLandscape(
         val hintScale = adaptiveHintScale(contentScale)
         val effectiveFontSize = (
             if (fontSize != androidx.compose.ui.unit.TextUnit.Unspecified) fontSize.value else 14f
-        ) * contentScale
+        ) * contentScale * labelScale
         val effectiveSwipeFontSize = swipeFontSize.value * hintScale
 
         Box(

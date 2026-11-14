@@ -167,6 +167,7 @@ object SettingsPreferences {
     private const val KEY_INPUT_TEXT_LOCATION = "input_text_location"
     private const val KEY_PAGE_SIZE = "page_size"
     private const val KEY_CANDIDATE_TEXT_SIZE = "candidate_text_size"
+    const val KEY_QWERTY_LETTER_SIZE_LEVEL = "qwerty_letter_size_level"
     private const val KEY_CANDIDATE_CELL_WIDTH_PERCENT = "candidate_cell_width_percent"
     private const val KEY_CURSOR_DRAG_ACTIVATION_DP = "cursor_drag_activation_dp"
     private const val KEY_CURSOR_DRAG_STEP_DP = "cursor_drag_step_dp"
@@ -846,6 +847,20 @@ object SettingsPreferences {
     }
 
     const val DEFAULT_CANDIDATE_TEXT_SIZE = 19
+
+    /** 26 键字母字号档位（-2..2，对应 80%..120%，每档 10%）。仅作用于 26 键字母键，九键不受影响。 */
+    val QWERTY_LETTER_SIZE_LEVELS = -2..2
+
+    fun qwertyLetterSizePercent(level: Int): Int = 100 + level * 10
+
+    fun getQwertyLetterSizeLevel(context: Context): Int =
+        getPrefs(context).getInt(KEY_QWERTY_LETTER_SIZE_LEVEL, 0).coerceIn(QWERTY_LETTER_SIZE_LEVELS)
+
+    fun setQwertyLetterSizeLevel(context: Context, level: Int) {
+        getPrefs(context).edit()
+            .putInt(KEY_QWERTY_LETTER_SIZE_LEVEL, level.coerceIn(QWERTY_LETTER_SIZE_LEVELS))
+            .apply()
+    }
 
     fun getCandidateTextSize(context: Context): Int {
         return getPrefs(context).getInt(KEY_CANDIDATE_TEXT_SIZE, DEFAULT_CANDIDATE_TEXT_SIZE)
