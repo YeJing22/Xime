@@ -867,7 +867,11 @@ private fun T9KeyboardContent(
             "space" -> {
                 // 空格上滑（keyboard.t9.keys.space.swipe_up，内置配置为直接输入 "0"）：
                 // commitDirect 直接上屏（与数字键上滑同路径，不经 T9 数字组合）
-                val spaceSwipe = KeysConfigHelper.getT9KeyGesture("space")?.swipeUp
+                val spaceGesture = KeysConfigHelper.getT9KeyGesture("space")
+                val spaceSwipe = spaceGesture?.swipeUp
+                // 空格长按（keyboard.t9.keys.space.long_press）：
+                // 旧实现只认内置语音，配置的 long_press 在这条路径上完全不生效。
+                val spaceLongPress = spaceGesture?.longPress?.values?.firstOrNull()
                 T9SpaceKey(
                     schemaName = uiState.schemaName, isSttEnabled = uiState.isSttEnabled,
                     voiceSticky = uiState.voiceSticky,
@@ -876,6 +880,14 @@ private fun T9KeyboardContent(
                     backgroundColor = keyBackgroundColor, textColor = keyTextColor,
                     modifier = modifier,
                     shadowEnabled = shadowEnabled, shadowElevation = shadowElevation, shadowShapeRadius = shadowShapeRadius,
+                    onLongPress = spaceLongPress?.let { action ->
+                        {
+                            // 与 26 键一致：语音动作在 STT 关闭时不触发
+                            if (!shouldSkipVoiceKeyAction(action, uiState.isSttEnabled)) {
+                                invokeKeyAction(action, onKeyPress, callbacks.onCommitText, onGestureAction)
+                            }
+                        }
+                    },
                     onSwipeUp = swipeHandlerFor(spaceSwipe, commitDirect, callbacks.onGestureAction),
                     swipeUpBadge = if (hintsActive && spaceSwipe?.display != DisplayMode.BUBBLE)
                         spaceSwipe?.label?.ifEmpty { spaceSwipe?.value } else null,
@@ -1314,6 +1326,8 @@ private fun T9SpaceKey(
     shadowEnabled: Boolean = true,
     shadowElevation: Dp = 1.dp,
     shadowShapeRadius: Dp = 8.dp,
+    /** 配置的长按动作（keyboard.t9.keys.space.long_press）；null 时走内置「长按进语音」。 */
+    onLongPress: (() -> Unit)? = null,
     /** 上滑动作（keyboard.t9.keys.space.swipe_up，无配置为 null 不响应滑动）。 */
     onSwipeUp: (() -> Unit)? = null,
     /** 上滑键面角标（display: key 时显示，通常为滑动目标字符如 "0"）。 */
@@ -1324,6 +1338,7 @@ private fun T9SpaceKey(
     val currentOnKeyPress by rememberUpdatedState(onKeyPress)
     val currentOnVoiceModeChange by rememberUpdatedState(onVoiceModeChange)
     val currentOnSwipeUp by rememberUpdatedState(onSwipeUp)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
     val density = LocalDensity.current
     val spaceShadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, backgroundColor) {
         if (shadowEnabled) {
@@ -1364,6 +1379,14 @@ private fun T9SpaceKey(
                     },
                     onLongPress = {
                         if (voiceSticky) return@detectTapGestures
+                        // 优先执行 keyboard.t9.keys.space.long_press 配置的动作；
+                        // 未配置时才回落到内置「长按进语音」。
+                        val configured = currentOnLongPress
+                        if (configured != null) {
+                            view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                            configured()
+                            return@detectTapGestures
+                        }
                         // 语音转文本开关关闭时长按不触发语音
                         if (!isSttEnabled) return@detectTapGestures
                         view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
