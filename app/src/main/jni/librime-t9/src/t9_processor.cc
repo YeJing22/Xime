@@ -107,7 +107,16 @@ T9Processor::T9Processor(const Ticket& ticket) : Processor(ticket) {
         // 命名建库的 Create(name, db_class) 在 UserDictionaryComponent 上，需下转。
         auto* dict_component = dynamic_cast<UserDictionaryComponent*>(user_dictionary);
         if (dict_component) {
-            phrase_dict_.reset(dict_component->Create("zc", "userdb"));
+            // 优先读取方案 user_dict_set/user_dict 配置，未配置时回退共享造词库 "zc"
+            std::string phrase_dict_name = "zc";
+            if (engine_ && engine_->schema() && engine_->schema()->config()) {
+                std::string configured;
+                if (engine_->schema()->config()->GetString("user_dict_set/user_dict", &configured) &&
+                    !configured.empty()) {
+                    phrase_dict_name = configured;
+                }
+            }
+            phrase_dict_.reset(dict_component->Create(phrase_dict_name, "userdb"));
             if (phrase_dict_) {
                 // 必须 Attach：UserDictionary::UpdateEntry 依赖 TranslateCodeToString，
                 // 而后者第一行就是 `if (!table_) return false;`（还要按 table 的音节表把
@@ -116,7 +125,7 @@ T9Processor::T9Processor(const Ticket& ticket) : Processor(ticket) {
                 if (dict_) phrase_dict_->Attach(dict_->primary_table(), dict_->prism());
                 phrase_dict_->Load();
             } else {
-                LOG(WARNING) << "[T9Dict] phrase dict 'zc' create failed";
+                LOG(WARNING) << "[T9Dict] phrase dict '" << phrase_dict_name << "' create failed";
             }
         } else {
             LOG(WARNING) << "[T9Dict] user_dictionary component cast failed";
@@ -155,6 +164,13 @@ ProcessResult T9Processor::ProcessKeyEvent(const KeyEvent& key_event) {
     T9LOG("ProcessKeyEvent: ch=%d('%c'), cur_input='%s', buf='%s'",
           ch, (ch >= 32 && ch < 127) ? (char)ch : '?',
           cur_input.c_str(), input_buffer_.ToBufferString().c_str());
+
+    // 新一轮输入开始（从空闲态按下新数字键）：清除上一轮造词的回滚缓存，
+    // 防止后续普通输入撤销某段同名 partial 时误把 zc 里已造好的词减权删除。
+    if (input_buffer_.is_empty() && ch >= '0' && ch <= '9') {
+        phrase_last_text_.clear();
+        phrase_last_code_.clear();
+    }
 
     // 状态同步：composition 被外部清空但本地状态仍存在 → 清空本地
     // 异步 flush 模型下，ctx->input() 反映上次 FlushRimeInput 后的引擎状态；
@@ -598,52 +614,154 @@ bool T9Processor::SelectCandidate(const std::string& candidate_pinyin,
 // pinyin 拆音节转原生 Code（key 由 RIME 生成，避免手拼字符串依赖内部格式）；
 // 撤销段时 Kotlin 调 ForgetEntry（commits=-1）回滚。
 
+// 按 UTF-8 码点拆分字符串（支持 BMP 汉字与 4 字节扩展区生僻字）。
+static std::vector<std::string> SplitUtf8Chars(const std::string& text) {
+    std::vector<std::string> chars;
+    size_t i = 0;
+    while (i < text.size()) {
+        unsigned char b = static_cast<unsigned char>(text[i]);
+        size_t len = 1;
+        if ((b & 0x80) == 0) {
+            len = 1;
+        } else if ((b & 0xE0) == 0xC0) {
+            len = 2;
+        } else if ((b & 0xF0) == 0xE0) {
+            len = 3;
+        } else if ((b & 0xF8) == 0xF0) {
+            len = 4;
+        }
+        if (i + len > text.size()) len = text.size() - i;
+        chars.push_back(text.substr(i, len));
+        i += len;
+    }
+    return chars;
+}
+
+// 查询主词表 primary_table 中音节 sid 下是否收录单字 ch；命中返回最大词频权重。
+static std::optional<double> LookupCharWeightInTable(
+    Table* table, SyllableId sid, const std::string& ch) {
+    if (!table || ch.empty()) return std::nullopt;
+    auto acc = table->QueryWords(sid);
+    std::optional<double> best_weight;
+    while (!acc.exhausted()) {
+        const table::Entry* e = acc.entry();
+        if (e && table->GetEntryText(*e) == ch) {
+            double w = static_cast<double>(e->weight);
+            if (!best_weight || w > *best_weight) {
+                best_weight = w;
+            }
+        }
+        acc.Next();
+    }
+    return best_weight;
+}
+
+void T9Processor::EnsureSyllabaryMaps() {
+    if (!syllabary_map_.empty() || !dict_ || !dict_->primary_table())
+        return;
+    Syllabary syllabary;
+    if (!dict_->primary_table()->GetSyllabary(&syllabary))
+        return;
+    // GetSyllabary 返回有序音节集合，遍历顺序即 SyllableId = 0, 1, 2... 升序，
+    // 因此 toned_syllables_by_norm_[norm] 天然按 SyllableId 升序排列，零哈希随机性。
+    SyllableId sid = 0;
+    for (const auto& s : syllabary) {
+        syllabary_map_[s] = sid;
+        if (HasTone(s)) {
+            std::string norm = NormalizePinyinComment(s);
+            if (!norm.empty()) {
+                toned_syllables_by_norm_[norm].push_back(sid);
+            }
+        }
+        ++sid;
+    }
+}
+
+std::optional<SyllableId> T9Processor::ResolveBestSyllableIdForChar(
+    const std::string& ch, const std::string& norm_syl) {
+    EnsureSyllabaryMaps();
+    if (norm_syl.empty() || !dict_ || !dict_->primary_table())
+        return std::nullopt;
+    Table* table = dict_->primary_table().get();
+    auto var_it = toned_syllables_by_norm_.find(norm_syl);
+    if (var_it != toned_syllables_by_norm_.end() && !var_it->second.empty()) {
+        if (!ch.empty()) {
+            // 在该无调拼写的所有带调变体（通常 1~4 个）中，按主词表单字权重选最佳声调。
+            std::optional<SyllableId> best_sid;
+            double best_weight = -1.0;
+            for (SyllableId sid : var_it->second) {
+                auto w = LookupCharWeightInTable(table, sid, ch);
+                if (w && (!best_sid || *w > best_weight)) {
+                    best_sid = sid;
+                    best_weight = *w;
+                }
+            }
+            if (best_sid) return best_sid;
+        }
+        // 带调变体中未收录该字时：若该字仅收录于轻声无调音节，优先采用轻声；
+        // 否则确定性回退到 SyllableId 最小的带调变体（绝不按哈希随机挑调）。
+        if (!ch.empty()) {
+            auto plain_it = syllabary_map_.find(norm_syl);
+            if (plain_it != syllabary_map_.end() &&
+                LookupCharWeightInTable(table, plain_it->second, ch).has_value()) {
+                return plain_it->second;
+            }
+        }
+        return var_it->second.front();
+    }
+    return std::nullopt;
+}
+
 bool T9Processor::BuildEntryForPinyin(const std::string& text,
                                       const std::string& pinyin,
                                       DictEntry* entry) {
     if (!entry || text.empty() || pinyin.empty())
         return false;
-    // 惰性构建 音节→SyllableId 映射（与 UserDictionary 的 RecruitEntry 一致：
-    // GetSyllabary 返回按 id 排序的音节集合，遍历顺序即 id）。
-    if (syllabary_map_.empty() && dict_ && dict_->primary_table()) {
-        Syllabary syllabary;
-        if (dict_->primary_table()->GetSyllabary(&syllabary)) {
-            SyllableId sid = 0;
-            for (const auto& s : syllabary)
-                syllabary_map_[s] = sid++;
-        }
-    }
+    EnsureSyllabaryMaps();
     if (syllabary_map_.empty())
         return false;
     auto syllables = ParseSyllables(pinyin);
     if (syllables.empty())
         return false;
+    auto chars = SplitUtf8Chars(text);
+    const bool char_aligned = (chars.size() == syllables.size());
+    Table* table = (dict_ && dict_->primary_table()) ? dict_->primary_table().get() : nullptr;
+
     Code code;
-    for (const auto& syl : syllables) {
-        // 声调保真：无声调音节（如调频拼音 "ji"）优先选带声调变体（jī/jí/jǐ/jì），
-        // 避免命中词库轻声音节（簸箕 ji）导致调频码丢声调（tone_display 失效）。
+    code.reserve(syllables.size());
+    for (size_t i = 0; i < syllables.size(); ++i) {
+        const auto& syl = syllables[i];
+        const std::string& ch = char_aligned ? chars[i] : std::string{};
+        const std::string norm = NormalizePinyinComment(syl);
         if (!HasTone(syl)) {
-            EnsureTonedSyllableMap();
-            auto toned = toned_syllable_map_.find(syl);
-            if (toned != toned_syllable_map_.end()) {
-                code.push_back(toned->second);
+            // 无声调音节：结合对应汉字在 primary_table 中按权重选规范带调变体。
+            auto best_id = ResolveBestSyllableIdForChar(ch, norm);
+            if (best_id) {
+                code.push_back(*best_id);
                 continue;
             }
         }
         auto it = syllabary_map_.find(syl);
-        if (it == syllabary_map_.end()) {
-            // 带声调词典（如带声调方案 běn）与无声调调频拼音（ben）格式差异：
-            // 表音节精确匹配失败时，借方案 Prism 解析（含 xlit 声调消除）。
-            auto prism_id = ResolveSyllableViaPrism(syl);
-            if (!prism_id) {
-                T9LOG(">> BuildEntryForPinyin: syllable '%s' not resolvable, skip",
-                      syl.c_str());
-                return false;  // 音节不在词典（如英文/符号），放弃调频
+        if (it != syllabary_map_.end()) {
+            // 传入了带调音节时也做一次词表合法性检验：若该字根本不读此声调，自动纠偏。
+            if (!ch.empty() && table &&
+                !LookupCharWeightInTable(table, it->second, ch).has_value()) {
+                if (auto fixed = ResolveBestSyllableIdForChar(ch, norm)) {
+                    code.push_back(*fixed);
+                    continue;
+                }
             }
-            code.push_back(*prism_id);
+            code.push_back(it->second);
             continue;
         }
-        code.push_back(it->second);
+        // 带声调词典与无声调拼音格式差异：借方案 Prism 解析（含 xlit 声调消除）。
+        auto prism_id = ResolveSyllableViaPrism(syl);
+        if (!prism_id) {
+            T9LOG(">> BuildEntryForPinyin: syllable '%s' not resolvable, skip",
+                  syl.c_str());
+            return false;  // 音节不在词典（如英文/符号），放弃调频
+        }
+        code.push_back(*prism_id);
     }
     entry->text = text;
     entry->code = code;
@@ -682,20 +800,6 @@ bool T9Processor::HasTone(const std::string& syllable) {
     return false;
 }
 
-void T9Processor::EnsureTonedSyllableMap() {
-    // 惰性构建 无声调拼写 → 带声调音节 映射（如 "ji" → jī 系任一，
-    // "ben" → běn），供 BuildEntryForPinyin 声调保真选择，避免命中轻声音节。
-    if (!toned_syllable_map_.empty() || syllabary_map_.empty())
-        return;
-    for (const auto& [s, id] : syllabary_map_) {
-        if (!HasTone(s)) continue;  // 跳过轻声音节（全 ASCII）
-        std::string norm = NormalizePinyinComment(s);
-        if (!norm.empty() && !toned_syllable_map_.count(norm)) {
-            toned_syllable_map_[norm] = id;  // 每个拼写取首个带调变体
-        }
-    }
-}
-
 void T9Processor::CachePhraseCode(const std::string& text,
                                   const std::string& comment,
                                   const Code& code) {
@@ -712,7 +816,8 @@ T9SyllableCode T9Processor::FindPhraseCode(
     const std::string& normalized_comment) const {
     for (const auto& e : phrase_code_cache_) {
         if (e.text == text &&
-            NormalizePinyinComment(e.comment) == normalized_comment) {
+            (normalized_comment.empty() ||
+             NormalizePinyinComment(e.comment) == normalized_comment)) {
             return e.code;
         }
     }
@@ -777,6 +882,72 @@ bool T9Processor::UpdateDictEntry(const std::string& text,
     return WriteDictEntry(text, entry.code, commits);
 }
 
+// 方案 A+（2026-11-26）：调频条目优先使用「选中候选的真实 Code」，并逐字用主词表校验洗白脏码。
+// - 校验条件：捕获文本拼接 == 上屏文本 + 音节数一致 + 反查拼写（去调）逐位一致
+// - 脏码拦截：若用户点选了 zc 里已有的脏自造词（或含脏自造词的 Sentence，如 杉→shán、田→tiǎn），
+//   主词表 QueryWords(id) 查不到对应汉字 → 立刻通过 resolve_char_fn 按单字权重纠偏为规范带调 ID；
+//   若主词表 QueryWords(id) 包含该字（如多音词「重庆 chóng qìng」），则原样保留，不被单字高频覆写。
+template <typename ResolveCharFn>
+static bool BuildEntryFromCommitCaptures(
+    const std::vector<std::pair<std::string, T9SyllableCode>>& captures,
+    const std::optional<std::pair<std::string, T9SyllableCode>>& pending,
+    Dictionary* dict,
+    const std::string& text,
+    const std::string& pinyin,
+    ResolveCharFn&& resolve_char_fn,
+    DictEntry* entry) {
+    if (!entry || text.empty() || !dict || !dict->primary_table())
+        return false;
+    std::string joined_text;
+    T9SyllableCode joined_code;
+    for (const auto& capture : captures) {
+        joined_text += capture.first;
+        joined_code.insert(joined_code.end(),
+                           capture.second.begin(), capture.second.end());
+    }
+    // 多段拼接偶有 capture 缺失（非 Phrase 候选等）：单段时用 pending 兜底。
+    if (joined_text != text && pending && pending->first == text) {
+        joined_text = pending->first;
+        joined_code = pending->second;
+    }
+    if (joined_text != text || joined_code.empty())
+        return false;
+    auto syllables = ParseSyllables(pinyin);
+    if (syllables.size() != joined_code.size())
+        return false;
+    const auto& table = dict->primary_table();
+    auto chars = SplitUtf8Chars(text);
+    const bool char_aligned = (chars.size() == joined_code.size());
+    Code code;
+    code.reserve(joined_code.size());
+    for (size_t i = 0; i < joined_code.size(); ++i) {
+        auto id = static_cast<SyllableId>(joined_code[i]);
+        std::string spelling = table->GetSyllableById(id);
+        if (spelling.empty())
+            return false;
+        const std::string norm_syl = NormalizePinyinComment(syllables[i]);
+        // 去声调后必须与传入拼音逐位一致：防止捕获码来自其它词表（如简码库）时
+        // 把不相干的音节 id 写进 zc。
+        if (NormalizePinyinComment(spelling) != norm_syl)
+            return false;
+        // 脏声调洗白：捕获码来自 zc 脏条目（或混有脏自造词的 Sentence）时，
+        // 主词表 primary_table->QueryWords(id) 中不含对应汉字 → 按单字词频纠偏。
+        if (char_aligned &&
+            !LookupCharWeightInTable(table.get(), id, chars[i]).has_value()) {
+            if (auto fixed = resolve_char_fn(chars[i], norm_syl)) {
+                T9_DICT_LOG("sanitize dirty tone: char='%s' old='%s'(%d) -> new='%s'(%d)",
+                            chars[i].c_str(), spelling.c_str(), id,
+                            table->GetSyllableById(*fixed).c_str(), *fixed);
+                id = *fixed;
+            }
+        }
+        code.push_back(id);
+    }
+    entry->text = text;
+    entry->code = code;
+    return true;
+}
+
 bool T9Processor::MemorizeEntry(const std::string& text,
                                 const std::string& pinyin) {
     // 场景判定：full_code == input_digits → 写 RIME userdb，否则 → 写 T9 数字词典。
@@ -787,11 +958,22 @@ bool T9Processor::MemorizeEntry(const std::string& text,
           input_buffer_.consumed_count);
     T9LOG(">> MemorizeEntry: text='%s' pinyin='%s'", text.c_str(), pinyin.c_str());
 
-    pending_fullcommit_capture_.reset();
-    undo_model_.ClearCommitCaptures();
-
     const std::string& digits = last_commit_digit_sequence_;
     std::string full_code_str = T9DigitUserDictCore::PinyinToFullCode(pinyin);
+
+    // 先取捕获（必须在 reset/Clear 之前）：真实 Code 含声调真相，优先于按注释重建；
+    // 同时对每字做主词表合法性校验，拦下并洗白来自 zc 历史脏条目的错误声调。
+    DictEntry captured_entry;
+    const bool from_capture = BuildEntryFromCommitCaptures(
+        undo_model_.commit_captures(), pending_fullcommit_capture_,
+        dict_.get(), text, pinyin,
+        [this](const std::string& ch, const std::string& norm_syl) {
+            return ResolveBestSyllableIdForChar(ch, norm_syl);
+        },
+        &captured_entry);
+
+    pending_fullcommit_capture_.reset();
+    undo_model_.ClearCommitCaptures();
 
     // 统一优先写 RIME userdb：召回由 script_translator 的 UserDictionary
     // 音节图查询承担，按「拼音音节路径」召回，对多段拼接自造词（左选择器
@@ -804,7 +986,12 @@ bool T9Processor::MemorizeEntry(const std::string& text,
     DictEntry entry;
     // 仅 T9_ENABLE_VERBOSE_LOG 构建下被 T9_DICT_LOG 读取（默认宏展开为空）。
     [[maybe_unused]] bool userdb_ok = false;
-    const bool resolvable = BuildEntryForPinyin(text, pinyin, &entry);
+    bool resolvable = from_capture;
+    if (from_capture) {
+        entry = captured_entry;
+    } else {
+        resolvable = BuildEntryForPinyin(text, pinyin, &entry);
+    }
     if (resolvable) {
         // 2026-10-25：写 zc（与全键盘共用的造词库），而非主翻译器词库 wanxiang。
         // 原因：九键方案的 translator/enable_user_dict 为 false（用户要求关闭自动调频），
@@ -812,6 +999,14 @@ bool T9Processor::MemorizeEntry(const std::string& text,
         // 全键盘（prism wanxiang）与九键（prism wanxiang_t9）都能查，实现造词互通。
         // 是否写、什么时候写由 Kotlin 侧「造词模式」标记决定，本函数不再承担自动学习。
         userdb_ok = WritePhraseEntry(text, entry.code);
+        if (!userdb_ok && from_capture) {
+            // 捕获码写不进去（词典不一致等）：退回按拼音重建，保持旧行为兜底。
+            DictEntry rebuilt;
+            if (BuildEntryForPinyin(text, pinyin, &rebuilt)) {
+                entry = rebuilt;
+                userdb_ok = WritePhraseEntry(text, entry.code);
+            }
+        }
         // 记下实际写入的 (text, code)：撤销段时按此精确回滚 zc（见 ForgetEntry）。
         if (userdb_ok) {
             phrase_last_text_ = text;
@@ -826,9 +1021,9 @@ bool T9Processor::MemorizeEntry(const std::string& text,
     // RimePerf INFO 直出（与 [T9Inc] 同模式），真机可据此判断调频路由。
     T9_DICT_LOG(
         "memorize text='%s' pinyin='%s' digits='%s' full_code='%s' "
-        "resolvable=%d userdb_ok=%d",
+        "resolvable=%d from_capture=%d userdb_ok=%d",
         text.c_str(), pinyin.c_str(), digits.c_str(), full_code_str.c_str(),
-        resolvable ? 1 : 0, userdb_ok ? 1 : 0);
+        resolvable ? 1 : 0, from_capture ? 1 : 0, userdb_ok ? 1 : 0);
     return true;
 }
 
@@ -879,12 +1074,15 @@ int T9Processor::QueryRimeConsumedDigits(
     // 精确计算出候选在输入中的匹配结束位置（Candidate::end()），
     // 其坐标基于 RIME 引擎当前 input 字符串（可能含分隔符）。
     // 换算规则：消费数字位数 = input[0:end) 中数字字符的个数。
-    if (!candidate_pinyin.has_value() || candidate_pinyin->empty()) return -1;
+    // 允许无 candidate_pinyin 时凭 candidate_text 定位候选（如超 spelling_hints 的 4 字整句），
+    // 以捕获其真实 Phrase::code() / Sentence::code() 与 end 消费位数。
+    const bool has_pinyin = candidate_pinyin.has_value() && !candidate_pinyin->empty();
+    const bool match_text = !candidate_text.empty();
+    if (!has_pinyin && !match_text) return -1;
     auto* ctx = engine_->context();
     if (!ctx) return -1;
     const std::string& rime_input = ctx->input();
     const auto& comp = ctx->composition();
-    const bool match_text = !candidate_text.empty();
     for (const auto& seg : comp) {
         if (!seg.menu) continue;
         // 只遍历已生成的候选（candidate_count()），不调用 Prepare(n) 强制扩展——
@@ -898,10 +1096,10 @@ int T9Processor::QueryRimeConsumedDigits(
             if (!genuine) continue;
             // 归一化比较（声调保真）：带声调词库的 genuine comment 可能保留声调
             // （"jì huà"），而 UI comment 经方案 lua 处理为无声调（"ji hua"）。
-            // 精确比较会漏匹配 → 调频码捕获失败 → fallback 命中轻声音节。
-            // 归一化后两者同为 "jihua"；多音字（yínháng/yínxíng）仍可区分。
-            if (NormalizePinyinComment(genuine->comment()) !=
-                NormalizePinyinComment(*candidate_pinyin))
+            // 仅当调用方传入了非空 candidate_pinyin 时比对注释。
+            if (has_pinyin &&
+                NormalizePinyinComment(genuine->comment()) !=
+                    NormalizePinyinComment(*candidate_pinyin))
                 continue;
             // 注释歧义根治：Kotlin 同时传入候选文本，双条件精确定位用户点选
             // 的候选（如 几股/击鼓 同注释 "ji gu"），避免捕获同注释他词的码。
@@ -919,7 +1117,8 @@ int T9Processor::QueryRimeConsumedDigits(
                     // 候选被 lua filter 链重建（非 Phrase）：从 t9_filter 预存的
                     // Phrase 码缓存兜底（filters 最前阶段候选尚为带调 Phrase）。
                     auto cached = FindPhraseCode(
-                        genuine->text(), NormalizePinyinComment(*candidate_pinyin));
+                        genuine->text(),
+                        has_pinyin ? NormalizePinyinComment(*candidate_pinyin) : "");
                     if (!cached.empty()) {
                         if (captured_code) *captured_code = Code(cached.begin(), cached.end());
                         if (captured_text) *captured_text = genuine->text();
@@ -933,7 +1132,7 @@ int T9Processor::QueryRimeConsumedDigits(
                 if (rime_input[k] >= '0' && rime_input[k] <= '9') ++digits;
             }
             T9LOG(">> QueryRimeConsumedDigits: pinyin='%s' end=%zu inputLen=%zu -> digits=%d",
-                  candidate_pinyin->c_str(), end, rime_input.size(), digits);
+                  has_pinyin ? candidate_pinyin->c_str() : "(empty)", end, rime_input.size(), digits);
             return digits;
         }
     }
@@ -1345,6 +1544,8 @@ void T9Processor::ClearComposition(int mode) {
     } else {
         // CLEAR_ALL
         EnterIdle();
+        phrase_last_text_.clear();
+        phrase_last_code_.clear();
         input_buffer_ = T9Buffer();
         undo_model_.Clear();  // 段模型同步：清空全部段状态
         separator_consumed_digits_.reset();

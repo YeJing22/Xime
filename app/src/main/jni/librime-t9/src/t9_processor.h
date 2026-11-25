@@ -169,9 +169,9 @@ private:
 
     // ── 辅助 ──
     void LogPreeditState();
-    // 构造 DictEntry（text + 拼音音节 code）：无声调音节优先带声调变体
-    // （toned_syllable_map_，声调保真），其次精确匹配，最后 Prism 兜底；
-    // 音节完全无法解析时返回 false（如英文/符号，放弃调频）。
+    // 构造 DictEntry（text + 拼音音节 code）：无声调音节结合对应汉字经 primary_table
+    // 的 QueryWords 按单字词频选规范带调 SyllableId（彻底避免哈希随机挑声调导致
+    // 杉→shán、田→tiǎn），其次精确匹配，最后 Prism 兜底；无法解析返回 false。
     bool BuildEntryForPinyin(const std::string& text, const std::string& pinyin,
                              DictEntry* entry);
     // 通过方案 Prism（含 speller algebra：xlit 声调消除 / 简拼派生）将拼音音节
@@ -179,11 +179,14 @@ private:
     // （ben）的格式差异。返回覆盖整个输入的单音节 id；无法解析返回 nullopt。
     // 例：ben → běn 的 SyllableId；ji → jǐ/轻声 ji 等任一命中变体。
     std::optional<SyllableId> ResolveSyllableViaPrism(const std::string& syllable);
-    // 惰性构建 无声调拼写 → 带声调音节 映射（调频声调保真，2026-08-16）：
-    // 带声调类词库 syllables 同时含带调音节（jì）与轻声音节（ji，簸箕），
-    // 无声调调频拼音直接命中轻声会丢声调 → userdb 候选 comment 无声调。
-    // 本映射保证无声调输入优先选带调变体（jī/jí/jǐ/jì 任一）。
-    void EnsureTonedSyllableMap();
+    // 惰性构建 音节→SyllableId 与 无声调拼写→有序带调变体列表 映射。
+    // 每个无调拼写的变体按 SyllableId 升序排列，彻底消除 unordered_map 遍历随机性。
+    void EnsureSyllabaryMaps();
+    // 为 (单字 ch, 无调拼写 norm_syl) 选择规范带调 SyllableId：
+    // 优先在 norm_syl 的带调变体中经 primary_table()->QueryWords(sid) 找包含 ch 且
+    // weight 最大的变体；若 ch 非空且仅匹配轻声无调项则用轻声；否则确定性取首个带调变体。
+    std::optional<SyllableId> ResolveBestSyllableIdForChar(
+        const std::string& ch, const std::string& norm_syl);
     // 判断音节是否含声调字符（非 ASCII 字节）。
     static bool HasTone(const std::string& syllable);
     // 调频写入/回滚公共实现（MemorizeEntry/ForgetEntry 共用）：commits=+1 记忆 / -1 回滚。
@@ -262,8 +265,8 @@ private:
     // 音节→SyllableId 映射（惰性构建，与 UserDictionary::Lookup 的 RecruitEntry
     // 构造方式一致：GetSyllabary 返回顺序即 id）。用于把拼音音节转为原生 Code。
     std::unordered_map<std::string, SyllableId> syllabary_map_;
-    // 无声调拼写 → 带声调音节 SyllableId（惰性构建，见 EnsureTonedSyllableMap）。
-    std::unordered_map<std::string, SyllableId> toned_syllable_map_;
+    // 无声调拼写 → 按 SyllableId 升序排列的带声调音节变体列表（见 EnsureSyllabaryMaps）。
+    std::unordered_map<std::string, std::vector<SyllableId>> toned_syllables_by_norm_;
     // Phrase 码缓存条目（t9_filter 预存，每次 flush 重建）。
     struct PhraseCodeEntry {
         std::string text;

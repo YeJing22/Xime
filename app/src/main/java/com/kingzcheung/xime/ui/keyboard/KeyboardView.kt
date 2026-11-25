@@ -267,8 +267,12 @@ fun KeyboardView(
             val text = candidateState.value.preeditText
             if (text.isNotEmpty()) {
                 if (keyboardState is KeyboardLayoutState.T9Pinyin && !isKanaSchema(state.currentSchemaId)) {
-                    val codeIndex = preeditCharIndexToCodeIndex(text, displayCharIndex)
-                    t9Controller.beginCodeEdit(codeIndex)
+                    // partial commit 态下 preeditText 含已选汉字（非纯编码），
+                    // 此时编辑剩余数字会导致偏移错位与 partial 段脱节，跳过进入编辑态。
+                    if (text.none { it.code > 0x7E }) {
+                        val codeIndex = preeditCharIndexToCodeIndex(text, displayCharIndex)
+                        t9Controller.beginCodeEdit(codeIndex)
+                    }
                 } else {
                     callbacks.onPreeditCaretSet?.invoke(displayCharIndex)
                 }
@@ -388,61 +392,18 @@ fun KeyboardView(
             var handwritingActiveLen by remember { mutableStateOf(0) }
             var handwritingLastSegLen by remember { mutableStateOf(0) }
 
-            // 数据源（展开与否即切换点）：展开态下候选栏与展开页同吃全量列表
-            // （expandedCandidates，展开时服务层重新拉取）；非展开态候选栏保持
-            // 引擎当前页（"每页候选词数"）
-            val expandedDataMode = candidatePageExpanded &&
-                candidateState.value.expandedCandidates.isNotEmpty()
-
             val isHandwritingPage = page is KeyboardPage.Main && (page as KeyboardPage.Main).type == MainType.HANDWRITING
             val showHandwritingCandidates = (isHandwritingPage || isHandwritingLookup) && handwritingCandidates.isNotEmpty()
 
+            // 候选栏单一渲染真源：单字过滤、展开全量源与索引映射全部在服务层
+            // CandidateState.displayCandidates/displayEngineIndices 中统一构建，UI 只负责渲染。
             val cs = candidateState.value
-            // 展开态候选栏数据源：全量列表（筛选态取单字子列表，仍是同源关系）。
-            // 每项携带全量原索引：筛选态过滤掉词组后位置索引 ≠ 全局索引，
-            // 点选/长按必须经 first 换算回全局索引，与展开页 globalIndices 同口径
-            val railExpanded = if (expandedDataMode) {
-                if (singleCharFilter) {
-                    cs.expandedCandidates.withIndex()
-                        .mapNotNull { (i, c) -> if (c.text.length == 1) i to c else null }
-                } else {
-                    cs.expandedCandidates.withIndex().map { it.index to it.value }
-                }
-            } else {
-                emptyList()
-            }
-            // 非展开态候选栏：单字筛选是否激活（激活后即使当前页无单字也显示空候选栏，
-            // 不回退全量）；筛选态取当前页候选的单字子列表（保留原索引，
-            // 点选/长按经 first 换算回原索引；引擎侧候选列表始终是全量，
-            // 单字筛选激活条件：非展开态 + 筛选开启 + 当前有候选（剪贴板候选除外）。
-            // 不依赖 isComposing：T9 的显示态（partial 半提交/RightCommit 等）该语义不统一，
-            // 部分输入串（如 yi'qian 场景）可能导致过滤不生效。
-            val normalFilterActive = !expandedDataMode && singleCharFilter &&
-                (cs.candidates.isNotEmpty() || cs.expandedCandidates.isNotEmpty()) &&
-                !cs.isShowingRecentClipboard
-            // 当前页能否筛出单字（候选为空，或当前页全为词组——如 wuyiyi/yiqian 等
-            // 合成切词后词组在前）决定单字数据源口径：
-            // 当前页能筛 → 用引擎当前页候选（索引=当前页索引，onCandidateSelect）；
-            // 筛不出 → 回退跨页全量 expandedCandidates（singleCharFilter 开启时服务层
-            // 已拉取；索引=全量索引，onGlobalCandidateSelect），保证普通界面单字模式
-            // 与展开页一致（2026-10-19 修复）
-            val singlePageEmpty = cs.candidates.isEmpty() || cs.candidates.none { it.length == 1 }
-            val railNormal = if (normalFilterActive) {
-                if (!singlePageEmpty) {
-                    cs.candidates.withIndex()
-                        .mapNotNull { (i, c) -> if (c.length == 1) i to c else null }
-                } else {
-                    cs.expandedCandidates.withIndex()
-                        .mapNotNull { (i, c) -> if (c.text.length == 1) i to c.text else null }
-                }
-            } else {
-                emptyList()
-            }
             val candidateBarState = remember(
-                cs.candidates, cs.candidateComments, cs.inputText, cs.preeditText, cs.isComposing,
+                cs.displayCandidates, cs.displayComments, cs.inputText, cs.preeditText, cs.isComposing,
                 cs.associationCandidates, cs.pendingEnglishText, cs.isShowingRecentClipboard, cs.hasNextPage,
+                cs.isDisplayFromGlobal, cs.singleCharFilter, cs.candidates,
                 state.isCalculatorMode, handwritingCandidates, handwritingComments, showHandwritingCandidates,
-                railExpanded, railNormal, cs.preeditCaretPos, state.recentClipboardItems,
+                cs.preeditCaretPos, state.recentClipboardItems,
             ) {
                 if (showHandwritingCandidates) {
                     CandidateBarState.AssociationOnly(
@@ -452,19 +413,8 @@ fun KeyboardView(
                     )
                 } else {
                     CandidateBarState.from(
-                        candidates = when {
-                            railExpanded.isNotEmpty() -> railExpanded.map { it.second.text }
-                            normalFilterActive -> railNormal.map { it.second }
-                            else -> cs.candidates
-                        },
-                        candidateComments = when {
-                            railExpanded.isNotEmpty() -> railExpanded.map { it.second.comment }
-                            normalFilterActive -> railNormal.map { (i, _) ->
-                                if (!singlePageEmpty) cs.candidateComments.getOrNull(i) ?: ""
-                                else cs.expandedCandidates.getOrNull(i)?.comment ?: ""
-                            }
-                            else -> cs.candidateComments
-                        },
+                        candidates = cs.displayCandidates,
+                        candidateComments = cs.displayComments,
                         inputText = cs.inputText,
                         preeditText = cs.preeditText,
                         isComposing = cs.isComposing,
@@ -474,11 +424,12 @@ fun KeyboardView(
                             cs.associationCandidates
                         },
                         isShowingRecentClipboard = cs.isShowingRecentClipboard,
-                        hasNextPage = cs.hasNextPage,
+                        hasNextPage = cs.hasNextPage ||
+                            (cs.singleCharFilter && cs.displayCandidates.isEmpty() && cs.candidates.isNotEmpty()),
                         isCalculatorActive = state.isCalculatorMode,
                         preeditCaretPos = cs.preeditCaretPos,
-                        // 剪贴板态：与 cs.candidates 同序同长，非图片位为 null（展开态数据源不同则不带图片）
-                        clipboardImages = if (cs.isShowingRecentClipboard && railExpanded.isEmpty() && !normalFilterActive) {
+                        // 剪贴板态：与 cs.displayCandidates 同序同长，非图片位为 null
+                        clipboardImages = if (cs.isShowingRecentClipboard && !cs.isDisplayFromGlobal) {
                             state.recentClipboardItems.map { if (it.isImage) it else null }
                         } else {
                             emptyList()
@@ -651,77 +602,49 @@ fun KeyboardView(
                                 handwritingComments = emptyList()
                                 handwritingClearSignal++
                             }
-                        } else if (expandedDataMode) {
-                            // 展开态候选栏数据源=全量列表（筛选态为其单字子列表）：
-                            // 位置索引经 railExpanded 换算全局索引再走全局链路
-                            val globalIndex = railExpanded.getOrNull(index)?.first
-                            if (globalIndex != null) {
-                                callbacks.onGlobalCandidateSelect?.invoke(globalIndex)
+                        } else {
+                            // 显示索引直传服务层：ImeKeyRouter 按 CandidateState.displayEngineIndices
+                            // 统一换算回引擎索引（或插件候选 commitText），UI 不再做索引分支。
+                            callbacks.onCandidateSelect(index)
+                            if (candidatePageExpanded) {
                                 viewModel.setCandidatePageExpanded(false)
                             }
-                        } else if (normalFilterActive) {
-                            // 单字筛选态（非展开）：位置索引经 railNormal 换算回原候选索引
-                            //（数据源为全量时索引即跨页全局索引，走全局链路）
-                            val origIndex = railNormal.getOrNull(index)?.first
-                            if (origIndex != null) {
-                                if (!singlePageEmpty) {
-                                    callbacks.onCandidateSelect(origIndex)
-                                } else {
-                                    callbacks.onGlobalCandidateSelect?.invoke(origIndex)
-                                }
-                            }
-                        } else {
-                            callbacks.onCandidateSelect(index)
                         }
                     },
                     onCandidateLongPress = { index ->
                         // 包裹待选：候选栏显示的是符号对，长按只提供「清空使用次数」
-                        val pairWrap = candidateState.value.isPairWrap
-                        val railEntry = if (expandedDataMode) railExpanded.getOrNull(index) else null
-                        val normalEntry = if (!expandedDataMode && normalFilterActive) railNormal.getOrNull(index) else null
-                        val word = railEntry?.second?.text
-                            ?: normalEntry?.second
-                            ?: candidateState.value.candidates.getOrNull(index)
+                        val cur = candidateState.value
+                        val pairWrap = cur.isPairWrap
+                        val resolved = cur.resolveDisplayCandidate(index)
+                        val word = resolved?.text
                         if (!word.isNullOrEmpty()) {
-                            val deleteEngine: () -> Unit = {
-                                if (railEntry != null) {
-                                    callbacks.onGlobalCandidateDelete?.invoke(railEntry.first)
-                                } else if (normalEntry != null) {
-                                    if (!singlePageEmpty) {
-                                        callbacks.onCandidateDelete?.invoke(normalEntry.first)
-                                    } else {
-                                        callbacks.onGlobalCandidateDelete?.invoke(normalEntry.first)
-                                    }
-                                } else {
-                                    callbacks.onCandidateDelete?.invoke(index)
-                                }
+                            // 包裹符号的「删除」= 清空使用次数；其余统一交服务层按显示索引映射删除
+                            val delete: () -> Unit = if (pairWrap) {
+                                { callbacks.onPairWrapReset?.invoke(index) }
+                            } else {
+                                { callbacks.onCandidateDelete?.invoke(index) }
                             }
-                            // 包裹符号的「删除」= 清空使用次数（不写用户词典）
-                            val delete: () -> Unit =
-                                if (pairWrap) ({ callbacks.onPairWrapReset?.invoke(index) }) else deleteEngine
-                            // 单字筛选态显示的是一份过滤后的子列表，与引擎候选页
-                            // 不同源；高亮会落到同序号的另一个候选上，故筛选态不排序。
-                            val sortable = !pairWrap && normalEntry == null &&
+                            // 单字筛选态显示的是过滤后的子列表，与引擎候选页位置不连续，故筛选态不排序。
+                            val sortable = !pairWrap && !cur.singleCharFilter && !resolved.isPluginCandidate &&
                                 callbacks.isCandidateSortAvailable?.invoke() == true
-                            val barHasPrev = candidateState.value.hasPrevPage
-                            val barHasNext = candidateState.value.hasNextPage
+                            val barHasPrev = cur.hasPrevPage
+                            val barHasNext = cur.hasNextPage
                             val sortHandler: ((CandidateSortAction) -> Unit)? =
                                 if (!sortable) null else { sortAction ->
-                                    if (railEntry != null) {
-                                        callbacks.onGlobalCandidateSort?.invoke(railEntry.first, sortAction)
-                                    } else {
-                                        callbacks.onCandidateSort?.invoke(index, sortAction)
-                                    }
+                                    callbacks.onCandidateSort?.invoke(index, sortAction)
                                 }
                             candidateMenu = CandidateMenuTarget(
                                 word = word,
                                 supportsSort = sortable,
-                                canSortUp = !pairWrap && if (railEntry != null) railEntry.first > 0
-                                else index > 0 || barHasPrev,
-                                canSortDown = !pairWrap && if (railEntry != null) {
-                                    railEntry.first < candidateState.value.expandedCandidates.lastIndex
+                                canSortUp = !pairWrap && if (resolved.fromGlobal) {
+                                    resolved.engineIndex > 0
                                 } else {
-                                    index < candidateState.value.candidates.lastIndex || barHasNext
+                                    index > 0 || barHasPrev
+                                },
+                                canSortDown = !pairWrap && if (resolved.fromGlobal) {
+                                    resolved.engineIndex < cur.expandedCandidates.lastIndex
+                                } else {
+                                    index < cur.displayCandidates.lastIndex || barHasNext
                                 },
                                 onSort = sortHandler,
                                 onDelete = delete,
@@ -1002,7 +925,13 @@ fun KeyboardView(
                                             t9Controller.clearRimeAndResend()
                                         T9InputController.DeleteResult.NOT_CONSUMED ->
                                             callbacks.onKeyPress("delete", false)
-                                        else -> {}
+                                        T9InputController.DeleteResult.DELETED,
+                                        T9InputController.DeleteResult.UNDO_CHOICE -> {
+                                            // 与主键盘退格同口径：编码删空时上报复位造词/包裹等临时态
+                                            if (t9Controller.inputBuffer.isEmpty()) {
+                                                callbacks.onT9CodeCleared?.invoke()
+                                            }
+                                        }
                                     }
                                 }
                             } else {

@@ -239,16 +239,18 @@ fun CandidateBar(
             showLeftIcon = true
         }
         is CandidateBarState.ChineseCandidates -> {
-            val taken = s.candidates.take(20)
-            // 候选栏按设置的"每页候选词数"显示引擎当前页，可左右滑动查看放不下的候选
-            displayCandidates = taken
+            // 不截断：普通态为引擎当前页，单字/展开态为全量列表，LazyRow 按需虚拟化渲染，
+            // 保证单字模式下候选栏单字数量与展开页严格一致。
+            displayCandidates = s.candidates
             displayComments = s.comments
             displayImages = emptyList()
 
             hasAnyMore = s.hasMore || candidateListState.canScrollForward
             showLeftIcon = false
-            displayAssociation = remember(s.associationCandidates, taken, s.inputText, textMeasurer) {
-                if (taken.isEmpty()) {
+            displayAssociation = remember(s.associationCandidates, s.candidates, s.inputText, textMeasurer) {
+                if (s.associationCandidates.isEmpty()) {
+                    emptyList()
+                } else if (s.candidates.isEmpty()) {
                     s.associationCandidates.take(PredictionManager.MAX_ASSOCIATION_COUNT)
                 } else {
                     val measureText = { text: String ->
@@ -259,23 +261,29 @@ fun CandidateBar(
                     }
                     val leftPx = with(density) { rowPaddingPx + 32.dp.toPx() }
                     val rowWidthPx = screenWidthPx - leftPx - rightSidePx
-                    val regularWidthPx = taken.sumOf { c ->
-                        measureText(c).toDouble() + itemPaddingPx
-                    }.toFloat()
                     val dividerWidthPx = with(density) { 9.dp.toPx() }
-                    val availablePx = rowWidthPx - regularWidthPx - dividerWidthPx
-
-                    var used = 0f
-                    val result = mutableListOf<String>()
-                    for (c in s.associationCandidates) {
-                        val w =
-                            measureText(c) + itemPaddingPx + (if (result.isEmpty()) 0f else spacingPx)
-                        if (used + w <= availablePx) {
-                            used += w
-                            result.add(c)
-                        } else break
+                    val maxRegularPx = rowWidthPx - dividerWidthPx
+                    var regularWidthPx = 0f
+                    for (c in s.candidates) {
+                        regularWidthPx += measureText(c) + itemPaddingPx
+                        if (regularWidthPx >= maxRegularPx) break
                     }
-                    result
+                    val availablePx = maxRegularPx - regularWidthPx
+                    if (availablePx <= 0f) {
+                        emptyList()
+                    } else {
+                        var used = 0f
+                        val result = mutableListOf<String>()
+                        for (c in s.associationCandidates) {
+                            val w =
+                                measureText(c) + itemPaddingPx + (if (result.isEmpty()) 0f else spacingPx)
+                            if (used + w <= availablePx) {
+                                used += w
+                                result.add(c)
+                            } else break
+                        }
+                        result
+                    }
                 }
             }
         }

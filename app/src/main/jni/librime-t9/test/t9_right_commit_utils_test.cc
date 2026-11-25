@@ -47,6 +47,19 @@ TEST(ParseSyllablesTest, FiltersNonLetterTokens) {
     EXPECT_EQ(ParseSyllables("ji 123 hua"), expected);
 }
 
+TEST(ParseSyllablesTest, KeepsSingleTonedVowelSyllables) {
+    // 带调单韵母零声母音节（ā/é/è/ò）UTF-8 全 >= 0x80，归一化后含字母，不可被丢弃
+    std::vector<std::string> expected{"kě", "è"};
+    EXPECT_EQ(ParseSyllables("kě è"), expected);
+
+    std::vector<std::string> expected2{"ā", "yí"};
+    EXPECT_EQ(ParseSyllables("ā yí"), expected2);
+
+    // 消费位数对齐也必须覆盖第二个单韵母音节（53=ke, 3=e → 共消费 3 位）
+    auto res = ComputeConsumedDigitsFromPinyin("533", std::optional<std::string>("kě è"));
+    EXPECT_EQ(res.consumed_digits, 3);
+}
+
 // ── ComputeConsumedDigitsFromPinyin ──
 // 对应 Kotlin：
 //   computeConsumedDigitsFromPinyin returns letter count when candidatePinyin has letters

@@ -146,6 +146,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -496,41 +498,97 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         sortProbeResult = false
     }
 
-    /** 刷新展开页的跨页全量候选；非展开态清空以省内存。编码变化与展开动作时调用 */
-    internal fun refreshExpandedCandidates() {
-        // 包裹待选：候选栏显示的是符号对，展开页不应拉引擎全量候选（点选会套错索引）
-        if (keyRouter.isPairWrapActive) {
-            if (candidateState.value.expandedCandidates.isNotEmpty()) {
-                candidateState.value = candidateState.value.copy(
-                    expandedCandidates = emptyList(),
-                    expandedActions = emptyList()
-                )
-            }
-            return
-        }
+    /**
+     * 按当前展开态/单字过滤开关同步拉取跨页全量候选（供单帧 CandidateState 构建使用）。
+     * 包裹待选、无需全量或当前无活跃引擎候选时直接返回空列表。
+     */
+    internal fun fetchExpandedCandidatesIfNeeded(hasActiveEngineCandidates: Boolean): List<RimeCandidate> {
+        if (keyRouter.isPairWrapActive) return emptyList()
         val needFull = keyboardViewModel.candidatePageExpanded.value ||
             keyboardViewModel.singleCharFilter.value
-        if (!needFull) {
-            if (candidateState.value.expandedCandidates.isNotEmpty()) {
-                candidateState.value = candidateState.value.copy(
+        if (!needFull || !hasActiveEngineCandidates) return emptyList()
+        val perfT0 = android.os.SystemClock.elapsedRealtime()
+        // 纠错候选由 librime 插件（correction_translator）直接产出并参与引擎排序，
+        // 展开页与单字模式只需拉取引擎的跨页全量候选，不再在 Kotlin 侧合成候选。
+        val all = rimeEngine.getAllCandidates().toList()
+        android.util.Log.d(
+            "CandidatePerf",
+            "fetchExpandedCandidatesIfNeeded: count=${all.size} cost=${android.os.SystemClock.elapsedRealtime() - perfT0}ms"
+        )
+        return all
+    }
+
+    /** 刷新展开页/单字模式的跨页全量候选并同步开关标志到 CandidateState。 */
+    internal fun refreshExpandedCandidates() {
+        val singleChar = keyboardViewModel.singleCharFilter.value
+        val expanded = keyboardViewModel.candidatePageExpanded.value
+        val cur = candidateState.value
+        // 包裹待选：候选栏显示的是符号对，不拉引擎全量候选（点选会套错索引）
+        if (keyRouter.isPairWrapActive) {
+            if (cur.expandedCandidates.isNotEmpty() ||
+                cur.singleCharFilter != singleChar ||
+                cur.candidatePageExpanded != expanded
+            ) {
+                candidateState.value = cur.copy(
                     expandedCandidates = emptyList(),
-                    expandedActions = emptyList()
+                    expandedActions = emptyList(),
+                    singleCharFilter = singleChar,
+                    candidatePageExpanded = expanded,
                 )
             }
             return
         }
+        val needFull = expanded || singleChar
+        if (!needFull) {
+            if (cur.expandedCandidates.isNotEmpty() ||
+                cur.singleCharFilter ||
+                cur.candidatePageExpanded
+            ) {
+                candidateState.value = cur.copy(
+                    expandedCandidates = emptyList(),
+                    expandedActions = emptyList(),
+                    singleCharFilter = false,
+                    candidatePageExpanded = false,
+                )
+            }
+            return
+        }
+        val isNonEngineDisplay = cur.isShowingRecentClipboard || cur.isCalculatorCandidates || cur.isRightCommitDisplay
+        val hasActive = !isNonEngineDisplay &&
+            (cur.candidates.isNotEmpty() || cur.isComposing || cur.inputText.isNotEmpty())
         val perfT0 = android.os.SystemClock.elapsedRealtime()
-        // 纠错候选由 librime 插件（correction_translator）直接产出并参与引擎排序，
-        // 展开页只需拉取引擎的跨页全量候选，不再在 Kotlin 侧合成候选。
-        val all = rimeEngine.getAllCandidates().toList()
-        candidateState.value = candidateState.value.copy(
+        val all = if (hasActive) rimeEngine.getAllCandidates().toList() else emptyList()
+        candidateState.value = cur.copy(
             expandedCandidates = all,
-            expandedActions = emptyList()
+            expandedActions = emptyList(),
+            singleCharFilter = singleChar,
+            candidatePageExpanded = expanded,
         )
         android.util.Log.d(
             "CandidatePerf",
-            "refreshExpandedCandidates: count=${all.size} cost=${android.os.SystemClock.elapsedRealtime() - perfT0}ms"
+            "refreshExpandedCandidates: count=${all.size} singleChar=$singleChar expanded=$expanded cost=${android.os.SystemClock.elapsedRealtime() - perfT0}ms"
         )
+        // 主线程 tryLocked 若遇引擎后台处理中会返回空：切到 keyProcessingDispatcher 补拉一次回填，
+        // 避免快速点击"单字"或展开按钮时偶发拿不到全量列表。
+        if (hasActive && all.isEmpty()) {
+            serviceScope.launch(keyProcessingDispatcher) {
+                val retryAll = rimeEngine.getAllCandidates().toList()
+                if (retryAll.isEmpty()) return@launch
+                withContext(Dispatchers.Main) {
+                    val latest = candidateState.value
+                    val latestNeedFull = keyboardViewModel.candidatePageExpanded.value ||
+                        keyboardViewModel.singleCharFilter.value
+                    if (latestNeedFull && !keyRouter.isPairWrapActive && latest.expandedCandidates.isEmpty()) {
+                        candidateState.value = latest.copy(
+                            expandedCandidates = retryAll,
+                            expandedActions = emptyList(),
+                            singleCharFilter = keyboardViewModel.singleCharFilter.value,
+                            candidatePageExpanded = keyboardViewModel.candidatePageExpanded.value,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /** 硬件键盘在展开态按 DPAD_DOWN/UP：展开页滚动一屏（经事件流驱动 UI） */
@@ -802,6 +860,19 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         registerSharedPrefsListener()
         
         initRimeEngine()
+
+        // 统一监听单字模式与展开页开关：任何入口切换或自动退出时，
+        // 自动按需拉取/释放全量候选并同步 CandidateState 的显示投影。
+        serviceScope.launch(Dispatchers.Main) {
+            combine(
+                keyboardViewModel.singleCharFilter,
+                keyboardViewModel.candidatePageExpanded,
+            ) { singleChar, expanded -> singleChar to expanded }
+                .distinctUntilChanged()
+                .collect {
+                    refreshExpandedCandidates()
+                }
+        }
         
         serviceScope.launch(Dispatchers.IO) {
             try {
@@ -2283,7 +2354,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         }
         // Caps Lock 的 meta state 由系统自动维护，与 Shift 同效（物理键盘大小写切换）
         val isShifted = e.isShiftPressed || e.isCapsLockOn
-        if (hasHardwareKeyboard && candidateState.value.candidates.isNotEmpty()) {
+        if (hasHardwareKeyboard && candidateState.value.displayCandidates.isNotEmpty()) {
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
                     if (keyboardViewModel.candidatePageExpanded.value) {
@@ -2298,7 +2369,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                     if (candidateState.value.hasPrevPage) { keyRouter.pageUp(); highlightIndex.intValue = 0; return true }
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    val maxIdx = candidateState.value.candidates.size - 1
+                    val maxIdx = candidateState.value.displayCandidates.size - 1
                     highlightIndex.intValue = (highlightIndex.intValue + 1).coerceAtMost(maxIdx)
                     return true
                 }
@@ -2307,7 +2378,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                     return true
                 }
                 KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_ENTER -> {
-                    if (candidateState.value.candidates.isNotEmpty()) {
+                    if (candidateState.value.displayCandidates.isNotEmpty()) {
                         keyRouter.selectCandidate(highlightIndex.intValue)
                         highlightIndex.intValue = 0
                         return true
@@ -2987,6 +3058,9 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         // 长按候选的操作层（置顶/前移/后移/删除）同样是会话内的临时态，
         // 键盘收起时一并收掉，否则下次弹出会停在浮层上。
         keyboardViewModel.dismissCandidateMenu()
+        // 会话结束/键盘收起：统一复位九键临时模式（包裹态、造词态、单字模式），避免跨输入框残留
+        keyRouter.clearTransientModes()
+        keyboardViewModel.setSingleCharFilter(false)
         calculatorEngine.clear()
         rimeEngine.clearComposition()
         t9PartialSegments.clear()
@@ -3017,6 +3091,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
             candidates = emptyList(),
             candidateComments = emptyList(),
             inputText = "",
+            preeditText = "",
             isComposing = false,
             isShowingRecentClipboard = false,
             associationCandidates = emptyList(),
@@ -3024,7 +3099,13 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
             hasNextPage = false,
             hasPrevPage = false,
             englishReplaceSupported = true,
-            candidateActions = emptyList()
+            candidateActions = emptyList(),
+            expandedCandidates = emptyList(),
+            expandedActions = emptyList(),
+            isPairWrap = false,
+            singleCharFilter = false,
+            isCalculatorCandidates = false,
+            isRightCommitDisplay = false,
         )
         endComposingInputBox()
     }

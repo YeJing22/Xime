@@ -173,6 +173,18 @@ fun T9KeyboardLayout(
     val configuration = LocalConfiguration.current
     val isLandscape = !isFloatingMode && configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
+    // 兜底清理：键盘收起/切换布局/手势被系统打断未触发 onRelease 时，
+    // 复位文件级退格周期标记并推进代际号，防止下次弹出首次长按退格被吞。
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            t9BackspaceDeletedInput = false
+            t9BackspaceStopped = false
+            t9CycleStartedWithInput = false
+            t9CycleStartSampledGen = -1
+            t9DeleteCycleGen++
+        }
+    }
+
     fun handleDelete(longPress: Boolean = false) {
         // 退格也自动退出单字模式
         callbacks.onExitSingleCharFilter?.invoke()

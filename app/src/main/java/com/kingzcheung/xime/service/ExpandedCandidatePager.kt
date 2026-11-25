@@ -61,6 +61,9 @@ object ExpandedCandidatePager {
         return rows
     }
 
+    /** 单字筛选判定（与 CandidateState 候选栏单字过滤共用同一口径）。 */
+    fun isSingleChar(text: String): Boolean = text.length == 1
+
     /**
      * 过滤后的全局索引列表。
      * @param singleCharOnly true 时只保留单字候选（筛选单字功能）
@@ -72,7 +75,7 @@ object ExpandedCandidatePager {
         fromIndex: Int = 0,
     ): List<Int> {
         val filtered = if (!singleCharOnly) all.indices.toList()
-        else all.indices.filter { all[it].text.length == 1 }
+        else all.indices.filter { isSingleChar(all[it].text) }
         return filtered.drop(fromIndex.coerceIn(0, filtered.size))
     }
 }

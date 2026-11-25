@@ -30,9 +30,12 @@ std::vector<std::string> ParseSyllables(const std::string& comment) {
         }
         std::string syl = comment.substr(start, pos - start);
 
-        // 仅保留包含字母的音节
+        // 仅保留归一化后包含字母的音节：
+        // 单韵母零声母带调音节（如 ā/é/ò）UTF-8 字节全 >= 0x80，直接判 ASCII isalpha
+        // 会把音节静默丢弃，导致多音节词（如 "kě è"）被截断只消费首音节。
+        std::string normalized_syl = NormalizePinyinComment(syl);
         bool has_letter = false;
-        for (char c : syl) {
+        for (char c : normalized_syl) {
             if (std::isalpha(static_cast<unsigned char>(c))) {
                 has_letter = true;
                 break;
@@ -111,9 +114,10 @@ ConsumedResult ComputeConsumedDigitsFromPinyin(
             }
         }
 
-        // 回退①：字母数代理
+        // 回退①：字母数代理（先去声调，避免带调元音被漏计）
+        std::string normalized_comment = NormalizePinyinComment(*candidate_pinyin);
         int letter_count = 0;
-        for (char c : *candidate_pinyin) {
+        for (char c : normalized_comment) {
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
                 ++letter_count;
             }

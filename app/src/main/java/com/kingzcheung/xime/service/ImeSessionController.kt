@@ -61,6 +61,7 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
         val displayComments: List<String>
         val isComposing: Boolean
         var t9CandidateActions: List<CandidateAction> = emptyList()
+        var isRightCommitDisplay = false
         if (isT9Schema) {
             // T9 编码显示永不回退原始数字 input：preedit 缺失，或含未转换数字
             //（合成切不出词时引擎把原始输入当编码回退，如全拼+简拼混合态）时，
@@ -70,6 +71,7 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
                 inputText.isEmpty() -> ""
                 else -> service.candidateState.value.preeditText
             }
+            isRightCommitDisplay = service.t9PartialSegments.isNotEmpty() && rawPreedit.isEmpty()
             FileLogger.d(
                 XimeInputMethodService.TAG,
                 "T9 display: enginePreedit='$preeditText' rawPreedit='$rawPreedit' input='$inputText' partials=${service.t9PartialSegments.size}" +
@@ -137,6 +139,13 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
             service.keyRouter.pairWrapSymbolsSorted()
         } else null
 
+        // 展开态或单字模式：先同步拉取跨页全量候选，与当前页状态单帧一次性写入，
+        // 避免先写当前页再写全量造成的中间帧错位与二次重组。
+        val hasActiveEngineCandidates = pairWrapSymbols == null &&
+            !isRightCommitDisplay &&
+            (displayCandidates.isNotEmpty() || isComposing || inputText.isNotEmpty())
+        val expandedAll = service.fetchExpandedCandidatesIfNeeded(hasActiveEngineCandidates)
+
         service.candidateState.value = service.candidateState.value.copy(
             // T9 保持合成显示态同源；非 T9 仅显示层用 preedit 回显，inputText 保留原始键入串
             inputText = if (isT9Schema) displayText else inputText,
@@ -154,20 +163,17 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
                 isT9Schema -> t9CandidateActions
                 else -> pluginActions
             },
+            expandedCandidates = expandedAll,
+            expandedActions = emptyList(),
             preeditCaretPos = displayCaretOffset(displayText, inputText),
             isPairWrap = pairWrapSymbols != null,
+            singleCharFilter = service.keyboardViewModel.singleCharFilter.value,
+            candidatePageExpanded = service.keyboardViewModel.candidatePageExpanded.value,
+            isCalculatorCandidates = false,
+            isRightCommitDisplay = pairWrapSymbols == null && isRightCommitDisplay,
         )
         if (isAsciiMode != service.uiState.value.isAsciiMode) {
             FileLogger.i(XimeInputMethodService.TAG, "applyComposition: ascii ${service.uiState.value.isAsciiMode}->$isAsciiMode")
-        }
-        // 展开态时刷新跨页全量候选并重置页码（编码已变化；包裹待选时不进展开页）
-        if (pairWrapSymbols == null) {
-            service.refreshExpandedCandidates()
-        } else {
-            service.candidateState.value = service.candidateState.value.copy(
-                expandedCandidates = emptyList(),
-                expandedActions = emptyList(),
-            )
         }
         // composing 快照 → 插件（input_changed 事件；T9 与候选栏同源显示态）
         service.pluginEvents.dispatchInputChanged(if (isT9Schema) displayText else inputText)
@@ -334,6 +340,7 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
         val displayCandidates: List<String>
         val displayComments: List<String>
         val isComposing: Boolean
+        var isRightCommitDisplay = false
         if (isT9Schema) {
             // 同 applyComposition：T9 编码显示永不回退原始数字 input，
             // preedit 缺失或含未转换数字时保留上一帧字母编码
@@ -342,6 +349,7 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
                 result.inputText.isEmpty() -> ""
                 else -> service.candidateState.value.preeditText
             }
+            isRightCommitDisplay = service.t9PartialSegments.isNotEmpty() && rawPreedit.isEmpty()
             val display = buildT9DisplayState(
                 service.t9PartialSegments.map { it.text }, rawPreedit, result.inputText, t9FilteredTexts, t9FilteredComments
             )
@@ -366,23 +374,39 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
             service.dismissInlineSuggestions()
         }
 
+        // 与 applyComposition 同口径：编码一变退出包裹态；若仍处于包裹态则保持符号对候选栏不被覆盖
+        service.keyRouter.onCompositionChangedForPairWrap(result.inputText)
+        val pairWrapSymbols = if (service.keyRouter.isPairWrapActive) {
+            service.keyRouter.pairWrapSymbolsSorted()
+        } else null
+
+        val hasActiveEngineCandidates = pairWrapSymbols == null &&
+            !isRightCommitDisplay &&
+            (displayCandidates.isNotEmpty() || isComposing || result.inputText.isNotEmpty())
+        val expandedAll = service.fetchExpandedCandidatesIfNeeded(hasActiveEngineCandidates)
+
         service.candidateState.value = service.candidateState.value.copy(
             inputText = if (isT9Schema) displayText else result.inputText,
             preeditText = displayText,
-            candidates = displayCandidates,
-            candidateComments = displayComments,
-            isComposing = isComposing,
+            candidates = pairWrapSymbols?.map { it.display } ?: displayCandidates,
+            candidateComments = pairWrapSymbols?.let { symbols -> List(symbols.size) { "" } } ?: displayComments,
+            isComposing = pairWrapSymbols != null || isComposing,
             associationCandidates = if ((isAsciiMode || !service.isChineseMode) && pendingEnglish.isEmpty()) emptyList() else service.candidateState.value.associationCandidates,
             isShowingRecentClipboard = false,
-            hasNextPage = result.hasNextPage,
-            hasPrevPage = result.hasPrevPage,
+            hasNextPage = pairWrapSymbols == null && result.hasNextPage,
+            hasPrevPage = pairWrapSymbols == null && result.hasPrevPage,
             // 候选词变换映射（T9 不接入变换，防御清空；ascii 时调用方不产生 actions）
-            candidateActions = if (isT9Schema) emptyList() else pluginActions,
-            preeditCaretPos = displayCaretOffset(displayText, result.inputText)
+            candidateActions = if (pairWrapSymbols != null || isT9Schema) emptyList() else pluginActions,
+            expandedCandidates = expandedAll,
+            expandedActions = emptyList(),
+            preeditCaretPos = displayCaretOffset(displayText, result.inputText),
+            isPairWrap = pairWrapSymbols != null,
+            singleCharFilter = service.keyboardViewModel.singleCharFilter.value,
+            candidatePageExpanded = service.keyboardViewModel.candidatePageExpanded.value,
+            isCalculatorCandidates = false,
+            isRightCommitDisplay = pairWrapSymbols == null && isRightCommitDisplay,
         )
         service.uiState.value = service.uiState.value.copy(isAsciiMode = isAsciiMode)
-        // 展开态时刷新跨页全量候选并重置页码（编码已变化）
-        service.refreshExpandedCandidates()
         // 候选展开页：编码删空（候选与联想均空）时自动收起，不留空页
         service.maybeCollapseCandidatePage()
         // composing 快照 → 插件（input_changed 事件；空编码表示本轮输入结束）
