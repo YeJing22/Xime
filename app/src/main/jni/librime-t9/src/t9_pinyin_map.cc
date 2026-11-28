@@ -179,6 +179,7 @@ T9PinyinMap::T9PinyinMap() {
 void T9PinyinMap::BuildCodeToPinyins() {
     // 对应 Kotlin codeToPinyins by lazy { PINYIN_LIST.groupBy { ... } }
     for (const auto& pinyin : PinyinList()) {
+        valid_syllables_.insert(pinyin);
         std::string code;
         code.reserve(pinyin.size());
         for (char c : pinyin) {
@@ -313,6 +314,93 @@ bool T9PinyinMap::AreDigitCodesMatching(const std::string& a,
     return *code_a == *code_b ||
            code_a->compare(0, code_b->size(), *code_b) == 0 ||
            code_b->compare(0, code_a->size(), *code_a) == 0;
+}
+
+bool T9PinyinMap::IsValidSyllable(const std::string& pinyin) const {
+    return valid_syllables_.count(pinyin) > 0;
+}
+
+static std::vector<SyllableOption> SplitContiguousPinyinChunk(
+    const T9PinyinMap& map,
+    const std::string& s) {
+    const int n = static_cast<int>(s.size());
+    if (n == 0) return {};
+    std::vector<int> dp_cost(n + 1, 0);
+    std::vector<int> dp_len(n + 1, 1);
+    for (int i = n - 1; i >= 0; --i) {
+        int best_cost = 1000000000;
+        int best_len = 1;
+        const int max_len = std::min(6, n - i);
+        for (int len = max_len; len >= 1; --len) {
+            std::string sub = s.substr(i, len);
+            if (map.IsValidSyllable(sub)) {
+                int cost = 10 + dp_cost[i + len];
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_len = len;
+                }
+            }
+        }
+        if (i + 2 <= n) {
+            std::string sub2 = s.substr(i, 2);
+            if (sub2 == "zh" || sub2 == "ch" || sub2 == "sh") {
+                int cost = 100 + dp_cost[i + 2];
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_len = 2;
+                }
+            }
+        }
+        int single_cost = 120 + dp_cost[i + 1];
+        if (single_cost < best_cost) {
+            best_cost = single_cost;
+            best_len = 1;
+        }
+        dp_cost[i] = best_cost;
+        dp_len[i] = best_len;
+    }
+    std::vector<SyllableOption> out;
+    int idx = 0;
+    while (idx < n) {
+        int step = std::max(1, dp_len[idx]);
+        std::string syl = s.substr(idx, step);
+        out.emplace_back(syl, step);
+        idx += step;
+    }
+    return out;
+}
+
+std::vector<SyllableOption> T9PinyinMap::SplitPinyinSyllables(
+    const std::string& pinyin) const {
+    std::vector<SyllableOption> out;
+    std::string chunk;
+    auto flush_chunk = [&]() {
+        if (chunk.empty()) return;
+        auto parts = SplitContiguousPinyinChunk(*this, chunk);
+        out.insert(out.end(), parts.begin(), parts.end());
+        chunk.clear();
+    };
+    const char* p = pinyin.c_str();
+    const char* end = p + pinyin.size();
+    while (p < end) {
+        if (*p == '\'' || *p == ' ') {
+            flush_chunk();
+            ++p;
+            continue;
+        }
+        uint32_t cp = DecodeUtf8(p, end);
+        if (cp == 0) continue;
+        if (cp < 0x80) {
+            if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) {
+                chunk.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(cp))));
+            }
+        } else {
+            char mapped = ToneToAscii(cp);
+            if (mapped != 0) chunk.push_back(mapped);
+        }
+    }
+    flush_chunk();
+    return out;
 }
 
 }  // namespace rime

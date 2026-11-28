@@ -151,11 +151,8 @@ fun CandidateBar(
     voicePluginName: String = "",
     /** 剪贴板图片候选 → 本地文件（null 时渲染占位图标）。 */
     clipboardImageFileOf: ((ClipboardItem) -> File?)? = null,
-    /**
-     * 九键「点进编码改拼音串」的编辑光标（以编码位/数字位计，-1 = 非编辑态）。
-     * 非负时气泡竖线按它定位（九键的编辑位置不经过引擎，见 T9InputController）。
-     */
-    codeEditDigitCaret: Int = -1,
+    /** 九键 26 键拼音编辑态快照（含已选词块、紧凑编辑串、光标与词块高亮）。 */
+    t9CodeEditState: com.kingzcheung.xime.rime.T9CodeEditState = com.kingzcheung.xime.rime.T9CodeEditState.INACTIVE,
     /** 编码气泡是否可点（点击进入编辑态）。false 时不上报可点区域，触摸行为不变。 */
     preeditTappable: Boolean = false,
     /**
@@ -332,9 +329,15 @@ fun CandidateBar(
 
     // 编码气泡：候选栏内计算编码文本后回写此状态，供 Column 的 drawBehind 读取绘制。
     // drawBehind 在下一帧读取最新值，无需同步；初始值取自当前 state 保证首帧即显示。
-    var preeditBubbleText by remember(state) {
-        mutableStateOf((state as? CandidateBarState.ChineseCandidates)?.preeditText
-            ?: (state as? CandidateBarState.ChineseCandidates)?.inputText ?: "")
+    var preeditBubbleText by remember(state, t9CodeEditState) {
+        mutableStateOf(
+            if (t9CodeEditState.active) {
+                t9CodeEditState.displayText
+            } else {
+                (state as? CandidateBarState.ChineseCandidates)?.preeditText
+                    ?: (state as? CandidateBarState.ChineseCandidates)?.inputText ?: ""
+            }
+        )
     }
     var preeditBubbleCaret by remember(state) {
         mutableStateOf((state as? CandidateBarState.ChineseCandidates)?.preeditCaretPos ?: -1)
@@ -348,20 +351,16 @@ fun CandidateBar(
             color = visuals.textColor.copy(alpha = 0.9f).toArgb()
         }
     }
-    val bubbleTappable = preeditTappable && showPreeditBubble
+    val bubbleTappable = (preeditTappable || t9CodeEditState.active) && showPreeditBubble
     // 气泡画在候选栏顶边之外（负坐标），窗口坐标 = 本节点窗口位置 + 气泡相对偏移
     var bubbleNodeOrigin by remember { mutableStateOf(Offset.Zero) }
     var bubbleNodeSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-    // 编辑态竖线按「编码位」定位（九键编辑位置不经过引擎）；非编辑态沿用服务层算好的偏移
-    val bubbleCaretOffset = if (codeEditDigitCaret >= 0) {
-        codeIndexToPreeditCharIndex(preeditBubbleText, codeEditDigitCaret)
+    val bubbleCaretOffset = if (t9CodeEditState.active) {
+        t9CodeEditState.displayCaretIndex
     } else {
         preeditBubbleCaret
     }
-    // 编辑态放大：点击编码后气泡弹到 PREEDIT_EDIT_SCALE 倍（商业输入法的「放大编辑」手感）。
-    // 两套编辑态都算：九键＝数字位光标（codeEditDigitCaret），其余键盘＝服务层
-    // editingCaretPos 经 displayCaretOffset 映射出的显示串光标（preeditCaretPos >= 0）。
-    val isCodeEditing = codeEditDigitCaret >= 0 ||
+    val isCodeEditing = t9CodeEditState.active ||
         (((state as? CandidateBarState.ChineseCandidates)?.preeditCaretPos) ?: -1) >= 0
     val bubbleScale by animateFloatAsState(
         targetValue = if (isCodeEditing) PREEDIT_EDIT_SCALE else 1f,
@@ -396,9 +395,13 @@ fun CandidateBar(
                 enabled = showPreeditBubble,
                 bubbleColor = visuals.backgroundColor,
                 textColor = visuals.textColor,
+                accentColor = visuals.accentColor,
                 textPaint = preeditBubblePaint,
                 scale = bubbleScale,
                 emphasized = isCodeEditing,
+                fullWidthWithReturn = t9CodeEditState.active,
+                highlightRange = t9CodeEditState.selectedPartialCharRange,
+                lockedPrefixLength = if (t9CodeEditState.active) t9CodeEditState.partialCharLength else 0,
             )
             .background(visuals.backgroundColor)
             .padding(horizontal = horizontalPadding),
@@ -406,7 +409,7 @@ fun CandidateBar(
     ) {
         LaunchedEffect(
             bubbleTappable, preeditBubbleText, bubbleNodeSize, bubbleNodeOrigin,
-            preeditBubblePaint, hitAreaScale,
+            preeditBubblePaint, hitAreaScale, t9CodeEditState.active,
         ) {
             val report = callbacks.onPreeditTapArea
             if (report == null) return@LaunchedEffect
@@ -414,16 +417,22 @@ fun CandidateBar(
                 report(null)
                 return@LaunchedEffect
             }
+            val fullBar = t9CodeEditState.active
+            val returnZonePx = with(density) { 44.dp.toPx() }
+            val extraBottomPx = with(density) { 12.dp.toPx() }
             val geometry = computePreeditBubbleGeometry(
                 text = preeditBubbleText,
                 containerWidth = bubbleNodeSize.width.toFloat(),
                 paint = preeditBubblePaint,
                 baseTextSizePx = with(density) { PREEDIT_BASE_TEXT_SP.sp.toPx() },
                 baseHorizontalPaddingPx = with(density) { 8.dp.toPx() },
-                baseVerticalPaddingPx = with(density) { 3.dp.toPx() },
-                bottomGapPx = with(density) { 2.dp.toPx() },
+                baseVerticalPaddingPx = with(density) { 4.dp.toPx() },
+                bottomGapPx = if (fullBar) 0f else with(density) { 2.dp.toPx() },
                 screenMarginPx = with(density) { 4.dp.toPx() },
                 scale = hitAreaScale,
+                fullWidthWithReturn = fullBar,
+                returnZoneWidthPx = returnZonePx,
+                extraBottomPaddingPx = extraBottomPx,
             )
             val left = bubbleNodeOrigin.x + geometry.left
             val top = bubbleNodeOrigin.y + geometry.top
@@ -443,6 +452,11 @@ fun CandidateBar(
                     lineCenterY = FloatArray(geometry.lines.size) { li ->
                         val line = geometry.lines[li]
                         bubbleNodeOrigin.y + geometry.top + line.top + line.height / 2f
+                    },
+                    returnButtonLeft = if (fullBar) {
+                        (left + geometry.width - returnZonePx).roundToInt()
+                    } else {
+                        Int.MAX_VALUE
                     },
                 )
             )
@@ -492,14 +506,15 @@ fun CandidateBar(
             return@Column
         }
 
-        val displayText = (state as? CandidateBarState.ChineseCandidates)?.preeditText
-            ?: (state as? CandidateBarState.ChineseCandidates)?.inputText ?: ""
-        // 编码显示已改为候选栏顶部的悬浮气泡（drawBehind 绘制，见 drawPreeditBubble），
-        // 栏内不再为编码保留布局空间——打字态与联想态的候选行共用同一垂直位置。
+        val displayText = if (t9CodeEditState.active) {
+            t9CodeEditState.displayText
+        } else {
+            (state as? CandidateBarState.ChineseCandidates)?.preeditText
+                ?: (state as? CandidateBarState.ChineseCandidates)?.inputText ?: ""
+        }
         preeditBubbleText = displayText
         preeditBubbleCaret = (state as? CandidateBarState.ChineseCandidates)?.preeditCaretPos ?: -1
-        // 造词模式常显提示（无编码时才借用气泡，有编码时气泡归拼音，见参数注释）
-        if (preeditBubbleText.isEmpty() && phraseBuildHint.isNotEmpty()) {
+        if (!t9CodeEditState.active && preeditBubbleText.isEmpty() && phraseBuildHint.isNotEmpty()) {
             preeditBubbleText = phraseBuildHint
             preeditBubbleCaret = -1
         }
@@ -1016,41 +1031,51 @@ private fun Modifier.drawPreeditBubble(
     enabled: Boolean,
     bubbleColor: Color,
     textColor: Color,
+    accentColor: Color,
     textPaint: android.graphics.Paint,
     caretOffset: Int = -1,
     /** 放大倍数（编辑态 1.8，动画驱动）；1.0 = 原大小。 */
     scale: Float = 1f,
     /** 编辑态强调：加深底色 + 加粗竖线。 */
     emphasized: Boolean = false,
+    /** 九键编辑态通栏模式：宽度撑满，绘制五边形游标指示与右侧退出返回箭头。 */
+    fullWidthWithReturn: Boolean = false,
+    /** 选中的已选词块区间（高亮圆角背景，提示可退格展开为拼音）。 */
+    highlightRange: IntRange? = null,
+    /** 前缀已选汉字总长度（编辑态下绘制底线区分已锁定汉字与可编辑拼音）。 */
+    lockedPrefixLength: Int = 0,
 ): Modifier = composed {
     val density = LocalDensity.current
-    val cornerRadiusPx = with(density) { 4.dp.toPx() }
+    val cornerRadiusPx = with(density) { if (fullWidthWithReturn) 0.dp.toPx() else 4.dp.toPx() }
+    val chipRadiusPx = with(density) { 3.dp.toPx() }
     val horizontalPaddingPx = with(density) { 8.dp.toPx() }
-    val verticalPaddingPx = with(density) { 3.dp.toPx() }
-    val bubbleBottomGapPx = with(density) { 2.dp.toPx() }
+    val verticalPaddingPx = with(density) { if (fullWidthWithReturn) 4.dp.toPx() else 3.dp.toPx() }
+    val bubbleBottomGapPx = with(density) { if (fullWidthWithReturn) 0.dp.toPx() else 2.dp.toPx() }
     val screenMarginPx = with(density) { 4.dp.toPx() }
-    val caretWidthPx = with(density) { if (emphasized) 2.6.dp.toPx() else 1.5.dp.toPx() }
+    val returnZonePx = with(density) { 44.dp.toPx() }
+    val extraBottomPx = with(density) { 12.dp.toPx() }
+    val caretWidthPx = with(density) { if (emphasized) 2.0.dp.toPx() else 1.5.dp.toPx() }
+    val underlineWidthPx = with(density) { 1.3.dp.toPx() }
     val baseTextSizePx = with(density) { PREEDIT_BASE_TEXT_SP.sp.toPx() }
 
-    // 气泡基色：优先用传入的主题背景色；其为全透明（CandidateBarVisuals 传
-    // Color.Transparent，真实背景由外层绘制）时按候选文字亮度推导，
-    // 保证浅色模式近白/深色模式深灰的可读对比。
     val isDarkTheme = textColor.luminance() > 0.5f
     val bubbleBaseColor = if (bubbleColor.alpha > 0.01f) {
         bubbleColor
     } else {
         if (isDarkTheme) Color(0xFF2D2F31) else Color(0xFFFAFAFA)
     }
-    // 打字态 62% 半透明；编辑态加深到 92%，让「正在改编码」一眼可辨
-    val bubbleBgColor = bubbleBaseColor.copy(alpha = if (emphasized) 0.92f else 0.62f)
-
-    // 文本画笔由调用方提供（同一份实例也用于可点区域测宽，避免两处字号漂移）
+    val bubbleBgColor = bubbleBaseColor.copy(
+        alpha = when {
+            fullWidthWithReturn -> 0.88f
+            emphasized -> 0.94f
+            else -> 0.62f
+        }
+    )
     val bubbleTextPaint = textPaint
 
     drawBehind {
         if (!enabled || text.isEmpty()) return@drawBehind
 
-        // 几何与可点区域上报共用同一份计算（computePreeditBubbleGeometry）
         val geometry = computePreeditBubbleGeometry(
             text = text,
             containerWidth = size.width,
@@ -1061,9 +1086,11 @@ private fun Modifier.drawPreeditBubble(
             bottomGapPx = bubbleBottomGapPx,
             screenMarginPx = screenMarginPx,
             scale = scale,
+            fullWidthWithReturn = fullWidthWithReturn,
+            returnZoneWidthPx = returnZonePx,
+            extraBottomPaddingPx = extraBottomPx,
         )
 
-        // 气泡主体
         drawRoundRect(
             color = bubbleBgColor,
             topLeft = Offset(geometry.left, geometry.top),
@@ -1071,7 +1098,52 @@ private fun Modifier.drawPreeditBubble(
             cornerRadius = CornerRadius(cornerRadiusPx)
         )
 
-        // 多行文本：每行左对齐，基线按 firstBaseline + 行号 * 行距
+        if (fullWidthWithReturn) {
+            drawLine(
+                color = textColor.copy(alpha = 0.12f),
+                start = Offset(geometry.left, geometry.top + geometry.height),
+                end = Offset(geometry.left + geometry.width, geometry.top + geometry.height),
+                strokeWidth = 1f,
+            )
+        }
+
+        // 已选汉字前缀底线 + 选中词块高亮底色
+        if (emphasized && (lockedPrefixLength > 0 || highlightRange != null)) {
+            geometry.lines.forEach { line ->
+                val lineEndChar = line.startCharIndex + line.text.length
+                if (lockedPrefixLength > line.startCharIndex) {
+                    val uStart = 0
+                    val uEnd = (minOf(lockedPrefixLength, lineEndChar) - line.startCharIndex)
+                        .coerceIn(0, line.text.length)
+                    if (uEnd > uStart) {
+                        val x1 = geometry.textLeft + line.charXs[uStart]
+                        val x2 = geometry.textLeft + line.charXs[uEnd]
+                        val y = geometry.top + line.top + line.height - 1.dp.toPx()
+                        drawLine(
+                            color = accentColor.copy(alpha = 0.45f),
+                            start = Offset(x1, y),
+                            end = Offset(x2, y),
+                            strokeWidth = underlineWidthPx,
+                        )
+                    }
+                }
+                if (highlightRange != null) {
+                    val hStart = maxOf(highlightRange.first, line.startCharIndex) - line.startCharIndex
+                    val hEnd = minOf(highlightRange.last + 1, lineEndChar) - line.startCharIndex
+                    if (hEnd > hStart && hStart >= 0 && hEnd <= line.text.length) {
+                        val x1 = geometry.textLeft + line.charXs[hStart]
+                        val x2 = geometry.textLeft + line.charXs[hEnd]
+                        drawRoundRect(
+                            color = accentColor.copy(alpha = 0.30f),
+                            topLeft = Offset(x1, geometry.top + line.top),
+                            size = Size(x2 - x1, line.height),
+                            cornerRadius = CornerRadius(chipRadiusPx),
+                        )
+                    }
+                }
+            }
+        }
+
         drawIntoCanvas { composeCanvas ->
             val canvas = composeCanvas.nativeCanvas
             geometry.lines.forEachIndexed { index, line ->
@@ -1080,18 +1152,66 @@ private fun Modifier.drawPreeditBubble(
             }
         }
 
-        // 编码编辑光标：caret 在 0..文本长度 时在该行对应字符边界画竖线（末尾也画，
-        // 编辑态停在末尾时用户仍能看出「在编辑」）；-1（默认打字态）不画，保持观感不变
         if (caretOffset in 0..text.length) {
             val (line, local) = geometry.locate(caretOffset.coerceIn(0, text.length))
             val caretX = geometry.textLeft + line.charXs[local]
             val caretTop = geometry.top + line.top
             drawLine(
-                color = textColor,
+                color = if (emphasized) accentColor else textColor,
                 start = Offset(caretX, caretTop + 1.dp.toPx()),
                 end = Offset(caretX, caretTop + line.height - 1.dp.toPx()),
                 strokeWidth = caretWidthPx
             )
+            // 九键通栏编辑态：在光标下方绘制上指五边形游标指示块（贴合主流九键编辑条视觉）
+            if (fullWidthWithReturn) {
+                val tipY = caretTop + line.height - 1.dp.toPx()
+                val shoulderY = tipY + 4.5.dp.toPx()
+                val baseY = tipY + 11.dp.toPx()
+                val halfW = 5.dp.toPx()
+                val handlePath = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(caretX, tipY)
+                    lineTo(caretX + halfW, shoulderY)
+                    lineTo(caretX + halfW, baseY)
+                    lineTo(caretX - halfW, baseY)
+                    lineTo(caretX - halfW, shoulderY)
+                    close()
+                }
+                drawPath(path = handlePath, color = textColor.copy(alpha = 0.92f), style = Fill)
+            }
+        }
+
+        // 九键通栏编辑态右侧绘制退出返回弧形箭头图标
+        if (fullWidthWithReturn) {
+            val cx = geometry.left + geometry.width - returnZonePx / 2f
+            val cy = geometry.top + geometry.height / 2f
+            val iconW = 9.dp.toPx()
+            val iconH = 5.5.dp.toPx()
+            val strokePx = 2.1.dp.toPx()
+            val iconColor = textColor.copy(alpha = 0.92f)
+            val curvePath = androidx.compose.ui.graphics.Path().apply {
+                moveTo(cx - iconW * 0.45f, cy - iconH * 0.25f)
+                cubicTo(
+                    cx + iconW * 0.35f, cy - iconH * 0.25f,
+                    cx + iconW * 0.95f, cy + iconH * 0.20f,
+                    cx + iconW * 0.75f, cy + iconH * 0.95f,
+                )
+            }
+            drawPath(
+                path = curvePath,
+                color = iconColor,
+                style = Stroke(width = strokePx, cap = StrokeCap.Round),
+            )
+            val headTipX = cx - iconW * 0.95f
+            val headBaseX = cx - iconW * 0.25f
+            val headY = cy - iconH * 0.25f
+            val headHalfH = 4.2.dp.toPx()
+            val arrowHead = androidx.compose.ui.graphics.Path().apply {
+                moveTo(headTipX, headY)
+                lineTo(headBaseX, headY - headHalfH)
+                lineTo(headBaseX, headY + headHalfH)
+                close()
+            }
+            drawPath(path = arrowHead, color = iconColor, style = Fill)
         }
     }
 }

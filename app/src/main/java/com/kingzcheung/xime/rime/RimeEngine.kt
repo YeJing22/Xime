@@ -910,7 +910,12 @@ class RimeEngine {
     private external fun nativeT9GetLeftPanelState(): String?
     private external fun nativeT9ClearComposition(mode: Int)
     private external fun nativeT9FlushRimeInput()
-    private external fun nativeT9SetDigitSequence(digits: String)
+    private external fun nativeT9PreviewEditedPinyin(pinyin: String)
+    private external fun nativeT9CommitEditedPinyin(
+        committedPinyins: String,
+        editedPinyin: String,
+        prefixHintPinyin: String,
+    )
     private external fun nativeT9GetAndConsumeUndoneRightCommitCount(): Int
     private external fun nativeT9GetRemainingDigits(): String?
     private external fun nativeT9GetFirstSyllableOptions(digits: String, maxResults: Int): String?
@@ -988,15 +993,28 @@ class RimeEngine {
     }
 
     /**
-     * 编码编辑：用整串数字重建 T9 输入模型并整串重发。
-     *
-     * 会清空已选音节与分隔符（编码改动后原锁定失效）。用于「点进编码改拼音串」，
-     * 保证 C++ buffer 与 RIME input 同步，避免下一次数字键用旧 buffer 覆盖编辑结果。
+     * 九键拼音编辑态实时预览：清空旧左选锁定并将编辑后的纯拼音串送入 RIME 取候选。
      */
-    fun t9SetDigitSequence(digits: String) {
+    fun t9PreviewEditedPinyin(pinyin: String) {
         if (!isInitialized) return
         tryLocked(Unit) {
-            nativeT9SetDigitSequence(digits)
+            if (!nativeHasSession() && !nativeCreateSession()) return@tryLocked
+            nativeT9PreviewEditedPinyin(pinyin)
+        }
+    }
+
+    /**
+     * 退出九键拼音编辑态：按已选前缀词拼音与编辑后拼音重建 C++ T9UndoModel + T9Buffer。
+     */
+    fun t9CommitEditedPinyin(
+        committedPinyins: String,
+        editedPinyin: String,
+        prefixHintPinyin: String = "",
+    ) {
+        if (!isInitialized) return
+        tryLocked(Unit) {
+            if (!nativeHasSession() && !nativeCreateSession()) return@tryLocked
+            nativeT9CommitEditedPinyin(committedPinyins, editedPinyin, prefixHintPinyin)
         }
     }
 

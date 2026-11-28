@@ -160,10 +160,17 @@ data class KeyboardCallbacks(
      */
     var onPreeditTapArea: ((PreeditTapArea?) -> Unit)? = null,
     /**
-     * 用户点了编码气泡：参数是**编码显示串的字符索引**（含音节分隔符）。
-     * 服务层只负责原生命中判定，索引→编码位的换算由键盘层做（它持有编码文本与控制器）。
+     * 用户点了编码气泡：
+     * - `charCellIndex`：落点命中的字符格索引（落在左右留白外为 -1），用于精确命中前缀已选汉字词块；
+     * - `boundaryIndex`：落点最近的字符边界索引（0..显示串长度），用于定位拼音插入光标。
      */
-    var onPreeditCodeTap: ((Int) -> Unit)? = null,
+    var onPreeditCodeTap: ((charCellIndex: Int, boundaryIndex: Int) -> Unit)? = null,
+    /** 用户点击九键拼音编辑条右侧的返回图标：退出放大编辑态并保留当前已改好的编码。 */
+    var onPreeditEditExit: (() -> Unit)? = null,
+    /** 读取当前九键局部选词段快照（供进入拼音编辑态初始化已选词块）。 */
+    val getT9PartialWords: (() -> List<com.kingzcheung.xime.rime.T9EditPartialWord>)? = null,
+    /** 九键拼音编辑态退格把已选词还原回拼音时回调，服务层同步移除累积段并回滚调频。 */
+    val onT9EditPartialsUnfolded: ((List<com.kingzcheung.xime.rime.T9EditPartialWord>) -> Unit)? = null,
     /**
      * 非九键中文键盘（全键盘/五笔等）点编码：把编码编辑光标设到显示串第 [displayIndex] 位。
      * 服务层负责换算成 raw input 偏移并写入 editingCaretPos——26 键的插字/删字/横滑

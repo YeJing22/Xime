@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.sp
 import com.kingzcheung.xime.R
 import com.kingzcheung.xime.rime.T9InputController
 import com.kingzcheung.xime.service.CandidateState
+import com.kingzcheung.xime.ui.theme.glassRim
 import com.kingzcheung.xime.ui.theme.KeyboardThemes
 import com.kingzcheung.xime.util.FileLogger
 import com.kingzcheung.xime.util.PermissionHelper
@@ -205,6 +206,7 @@ fun T9KeyboardLayout(
         //      （按下时已有输入串，或本周期删过），否则「刚打完数字立刻长按」时
         //      cachedInput 还没回填，会把首个退格吃掉。
         if (longPress && (t9BackspaceDeletedInput || t9CycleStartedWithInput) &&
+            !controller.isCodeEditing &&
             (t9BackspaceStopped ||
                 (controller.inputBuffer.isEmpty() &&
                     controller.leftPanelState == T9InputController.LeftPanelState.IDLE))
@@ -582,8 +584,9 @@ private fun T9KeyboardContent(
     }
 
     val density = LocalDensity.current
-    val candidateShadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, keyBackgroundColor) {
-        if (shadowEnabled) {
+    val candidateDrawShadow = keyShadowEnabled(shadowEnabled)
+    val candidateShadowModifier = remember(candidateDrawShadow, shadowElevation, shadowShapeRadius, density, keyBackgroundColor) {
+        if (candidateDrawShadow) {
             val offsetPx = with(density) { shadowElevation.toPx() }
             val cornerPx = with(density) { shadowShapeRadius.toPx() }
             val color = crispShadowColor(keyBackgroundColor)
@@ -629,7 +632,8 @@ private fun T9KeyboardContent(
                 .padding(LocalKeyVisualPadding.current)
                 .then(candidateShadowModifier)
                 .clip(RoundedCornerShape(LocalKeyCornerRadius.current))
-                .background(keyBackgroundColor)
+                .background(glassFill(keyBackgroundColor))
+                .glassRim(RoundedCornerShape(LocalKeyCornerRadius.current))
                 .border(
                     LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent),
                     RoundedCornerShape(LocalKeyCornerRadius.current)
@@ -931,7 +935,7 @@ private fun T9KeyboardContent(
                     // 手势开始采样一次「按下时是否已有输入串」（同手势的二次 onPress 不覆盖）
                     if (t9CycleStartSampledGen != t9DeleteCycleGen) {
                         t9CycleStartSampledGen = t9DeleteCycleGen
-                        t9CycleStartedWithInput = controller.inputBuffer.isNotEmpty()
+                        t9CycleStartedWithInput = controller.inputBuffer.isNotEmpty() || controller.isCodeEditing
                     }
                     onKeyPressDown?.invoke("delete")
                 },
@@ -1269,8 +1273,9 @@ private fun ResetKey(
     val currentOnPress by rememberUpdatedState(onPress)
     val density = LocalDensity.current
     val shape = RoundedCornerShape(shadowShapeRadius)
-    val shadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, backgroundColor) {
-        if (shadowEnabled) {
+    val drawShadow = keyShadowEnabled(shadowEnabled)
+    val shadowModifier = remember(drawShadow, shadowElevation, shadowShapeRadius, density, backgroundColor) {
+        if (drawShadow) {
             val offsetPx = with(density) { shadowElevation.toPx() }
             val cornerPx = with(density) { shadowShapeRadius.toPx() }
             val color = crispShadowColor(backgroundColor)
@@ -1291,7 +1296,7 @@ private fun ResetKey(
             .padding(horizontal = 2.dp, vertical = 4.dp)
             .then(shadowModifier)
             .clip(shape)
-            .background(if (isPressed) backgroundColor.copy(alpha = 0.7f) else backgroundColor)
+            .background(glassFillPressed(backgroundColor, isPressed))
             .border(LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent), shape)
             .pointerInput(Unit) {
                 detectTapGestures(onPress = {
@@ -1352,8 +1357,9 @@ private fun T9SpaceKey(
     val currentOnSwipeUp by rememberUpdatedState(onSwipeUp)
     val currentOnLongPress by rememberUpdatedState(onLongPress)
     val density = LocalDensity.current
-    val spaceShadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, backgroundColor) {
-        if (shadowEnabled) {
+    val spaceDrawShadow = keyShadowEnabled(shadowEnabled)
+    val spaceShadowModifier = remember(spaceDrawShadow, shadowElevation, shadowShapeRadius, density, backgroundColor) {
+        if (spaceDrawShadow) {
             val offsetPx = with(density) { shadowElevation.toPx() }
             val cornerPx = with(density) { shadowShapeRadius.toPx() }
             val color = crispShadowColor(backgroundColor)
@@ -1438,7 +1444,8 @@ private fun T9SpaceKey(
                 .fillMaxSize()
                 .then(spaceShadowModifier)
                 .clip(RoundedCornerShape(LocalKeyCornerRadius.current))
-                .background(backgroundColor)
+                .background(glassFill(backgroundColor))
+                .glassRim(RoundedCornerShape(LocalKeyCornerRadius.current))
                 .border(
                     LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent),
                     RoundedCornerShape(LocalKeyCornerRadius.current)

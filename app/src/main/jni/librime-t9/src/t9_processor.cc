@@ -1482,30 +1482,186 @@ std::string T9Processor::GetLeftPanelState() const {
 // T8: ReplaceFullPinyin / ClearComposition
 // ════════════════════════════════════════
 
-void T9Processor::ReplaceDigitSequence(const std::string& digits) {
-    // 编码编辑：整串数字重建。
-    // 只保留「数字序列」这一层语义——已选音节（selections）、consumed、分隔符全部作废，
-    // 因为编码本身被改动了，原先锁定的音节边界不再成立（对应 Kotlin 侧清空左栏选择）。
-    // 不做逐位 replay（那会触发 N 次 compose），单次 set_input 后由调用方统一刷新。
-    input_buffer_ = T9Buffer(digits);
-    original_digit_sequence_ = digits;
-    separator_consumed_digits_.reset();
-    last_choice_consumed_digits_.reset();
+// 将纯数字段结合候选注释 hint（或贪心切分兜底）解析为锁定音节列表（用于后方存在锁定音节时对齐前缀）。
+static std::vector<SyllableOption> ResolveDigitsToSyllables(
+    const std::string& digits,
+    const std::vector<std::string>& hint_words,
+    size_t& hint_idx) {
+    std::vector<SyllableOption> out;
+    size_t pos = 0;
+    while (pos < digits.size() && hint_idx < hint_words.size()) {
+        const std::string& w = hint_words[hint_idx];
+        auto code = T9PinyinMap::Instance().PinyinToDigitCode(w);
+        if (code && pos + code->size() <= digits.size() &&
+            digits.compare(pos, code->size(), *code) == 0) {
+            out.emplace_back(w, static_cast<int>(code->size()));
+            pos += code->size();
+            ++hint_idx;
+        } else {
+            break;
+        }
+    }
+    if (pos < digits.size()) {
+        auto fallback = T9PinyinMap::Instance().GreedySplit(digits.substr(pos));
+        out.insert(out.end(), fallback.begin(), fallback.end());
+    }
+    return out;
+}
+
+void T9Processor::PreviewEditedPinyin(const std::string& pinyin) {
+    EnterIdle();
+    undo_model_.Clear();
+    last_rime_input_.clear();
+    pending_action_ = RimePendingAction::kNone;
+    pending_input_.clear();
+    engine_->context()->Clear();
+    if (!pinyin.empty()) {
+        SyncRimeInput(pinyin);
+    }
+    T9LOG("PreviewEditedPinyin: '%s'", pinyin.c_str());
+}
+
+void T9Processor::CommitEditedPinyin(const std::string& committed_pinyins,
+                                      const std::string& edited_pinyin,
+                                      const std::string& prefix_hint_pinyin) {
+    std::string effective_hint = prefix_hint_pinyin;
+    if (effective_hint.empty() && !edited_pinyin.empty() &&
+        engine_->context()->input() == edited_pinyin) {
+        if (auto cand = engine_->context()->GetSelectedCandidate()) {
+            effective_hint = cand->comment();
+        }
+    }
+    std::vector<std::string> hint_words;
+    if (!effective_hint.empty()) {
+        std::istringstream iss(NormalizePinyinComment(effective_hint));
+        std::string w;
+        while (iss >> w) {
+            if (!w.empty()) hint_words.push_back(w);
+        }
+    }
+
+    EnterIdle();
+    undo_model_.Clear();
     last_rime_input_.clear();
     pending_action_ = RimePendingAction::kNone;
     pending_input_.clear();
 
-    if (digits.empty()) {
-        EnterIdle();
-        engine_->context()->Clear();
-        T9LOG("ReplaceDigitSequence: empty -> idle");
-        return;
+    // 1. 重建前缀已右选提交段（committed_pinyins，以 ';' 分隔每次右选）
+    if (!committed_pinyins.empty()) {
+        size_t start = 0;
+        while (start <= committed_pinyins.size()) {
+            size_t semi = committed_pinyins.find(';', start);
+            std::string group = (semi == std::string::npos)
+                ? committed_pinyins.substr(start)
+                : committed_pinyins.substr(start, semi - start);
+            auto group_syls = T9PinyinMap::Instance().SplitPinyinSyllables(group);
+            std::vector<int> group_indices;
+            for (const auto& syl : group_syls) {
+                int pushed = 0;
+                for (char c : syl.pinyin) {
+                    char d = T9PinyinMap::LetterToDigit(c);
+                    if (d != 0) {
+                        undo_model_.DigitPressed(d);
+                        ++pushed;
+                    }
+                }
+                if (pushed > 0) {
+                    int idx = static_cast<int>(undo_model_.segments().size());
+                    undo_model_.LeftChoice(SyllableOption(syl.pinyin, pushed));
+                    group_indices.push_back(idx);
+                }
+            }
+            if (!group_indices.empty()) {
+                undo_model_.RightCommitMulti(group_indices);
+            }
+            if (semi == std::string::npos) break;
+            start = semi + 1;
+        }
     }
-    // 先清 composition 再整串重设：与 ReplaceFullPinyin 同理，残留 segments 会让
-    // BuildSyllableGraph 找不到候选。
+
+    // 2. 重建编辑区（支持纯数字串 "9366353"、含手动分词符 "936'63"、左栏锁定前缀 "zen'6353"）
+    // 找到最后一个字母位置：其后的数字保持未分配活数字（INPUT/混合态），其前的段转为锁定音节以满足 T9UndoModel 前缀连续不变式
+    size_t last_alpha = std::string::npos;
+    for (size_t i = 0; i < edited_pinyin.size(); ++i) {
+        char c = edited_pinyin[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            last_alpha = i;
+        }
+    }
+
+    size_t tail_start = 0;
+    if (last_alpha != std::string::npos) {
+        tail_start = last_alpha + 1;
+        if (tail_start < edited_pinyin.size() && edited_pinyin[tail_start] == '\'') {
+            ++tail_start;  // 跳过锁定音节与后续未分配数字之间的结构连接符
+        }
+        std::string locked_part = edited_pinyin.substr(0, last_alpha + 1);
+        size_t hint_idx = 0;
+        size_t p = 0;
+        while (p < locked_part.size()) {
+            if (locked_part[p] == '\'' || locked_part[p] == ' ') {
+                ++p;
+                continue;
+            }
+            if (locked_part[p] >= '0' && locked_part[p] <= '9') {
+                size_t s = p;
+                while (p < locked_part.size() && locked_part[p] >= '0' && locked_part[p] <= '9') ++p;
+                auto syls = ResolveDigitsToSyllables(locked_part.substr(s, p - s), hint_words, hint_idx);
+                for (const auto& syl : syls) {
+                    int pushed = 0;
+                    for (char c : syl.pinyin) {
+                        char d = T9PinyinMap::LetterToDigit(c);
+                        if (d != 0) { undo_model_.DigitPressed(d); ++pushed; }
+                    }
+                    if (pushed > 0) undo_model_.LeftChoice(SyllableOption(syl.pinyin, pushed));
+                }
+            } else {
+                size_t s = p;
+                while (p < locked_part.size() &&
+                       locked_part[p] != '\'' && locked_part[p] != ' ' &&
+                       !(locked_part[p] >= '0' && locked_part[p] <= '9')) {
+                    ++p;
+                }
+                auto syls = T9PinyinMap::Instance().SplitPinyinSyllables(locked_part.substr(s, p - s));
+                for (const auto& syl : syls) {
+                    int pushed = 0;
+                    for (char c : syl.pinyin) {
+                        char d = T9PinyinMap::LetterToDigit(c);
+                        if (d != 0) { undo_model_.DigitPressed(d); ++pushed; }
+                    }
+                    if (pushed > 0) {
+                        undo_model_.LeftChoice(SyllableOption(syl.pinyin, pushed));
+                        if (hint_idx < hint_words.size()) ++hint_idx;
+                    }
+                }
+            }
+        }
+    }
+
+    // 尾部未锁定数字与手动分词符：原样按 DigitPressed / SeparatorPressed 压入，保持自由切分活性
+    for (size_t i = tail_start; i < edited_pinyin.size(); ++i) {
+        char c = edited_pinyin[i];
+        if (c >= '2' && c <= '9') {
+            undo_model_.DigitPressed(c);
+        } else if (c == '\'') {
+            int cur_digits = static_cast<int>(undo_model_.ToBuffer().digit_sequence.size());
+            undo_model_.SeparatorPressed(cur_digits);
+        }
+    }
+
+    input_buffer_ = undo_model_.ToBuffer();
+    original_digit_sequence_ = input_buffer_.digit_sequence;
+    DeriveStateMachineFromUndoModel();
+
     engine_->context()->Clear();
-    SyncRimeInput(digits);
-    T9LOG("ReplaceDigitSequence: '%s'", digits.c_str());
+    if (input_buffer_.IsZombieRCBufferState() && undo_model_.HasPendingCommit()) {
+        T9LOG("CommitEditedPinyin: zombie RC state, keep RIME input empty");
+    } else if (!input_buffer_.is_empty()) {
+        SyncRimeInput(input_buffer_.ToRimeInputString(manual_delimiter_));
+    }
+    T9LOG("CommitEditedPinyin: committed='%s' edited='%s' -> rime='%s'",
+          committed_pinyins.c_str(), edited_pinyin.c_str(),
+          input_buffer_.ToRimeInputString(manual_delimiter_).c_str());
 }
 
 

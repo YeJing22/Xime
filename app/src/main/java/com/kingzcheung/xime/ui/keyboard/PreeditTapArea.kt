@@ -31,6 +31,8 @@ class PreeditTapArea(
     private val lineCharBoundsX: Array<FloatArray>,
     /** 每行垂直中心（窗口 y），用于「先选行」。 */
     private val lineCenterY: FloatArray,
+    /** 右侧退出编辑按钮热区左边界（窗口 x；无返回按钮时为 Int.MAX_VALUE）。 */
+    val returnButtonLeft: Int = Int.MAX_VALUE,
 ) {
     val isEmpty: Boolean
         get() = right <= left || bottom <= top || lineCharBoundsX.isEmpty()
@@ -44,6 +46,9 @@ class PreeditTapArea(
 
     fun contains(x: Float, y: Float): Boolean =
         x >= left && x <= right && y >= top && y <= bottom
+
+    fun isReturnButtonHit(x: Float, y: Float): Boolean =
+        contains(x, y) && x >= returnButtonLeft
 
     /** 落点最近的字符边界 → 显示串字符索引（0..文本长度）。 */
     fun indexAt(x: Float, y: Float): Int {
@@ -70,10 +75,34 @@ class PreeditTapArea(
         return lineStarts[li] + bi
     }
 
+    /** 落点命中的字符格索引（0 until 文本长度）；落在文本左右内边距空白处时返回 -1。 */
+    fun charCellAt(x: Float, y: Float): Int {
+        if (lineCharBoundsX.isEmpty()) return -1
+        var li = 0
+        var bestLine = Float.MAX_VALUE
+        for (i in lineCenterY.indices) {
+            val d = abs(lineCenterY[i] - y)
+            if (d < bestLine) {
+                bestLine = d
+                li = i
+            }
+        }
+        val bounds = lineCharBoundsX[li]
+        if (bounds.size <= 1) return -1
+        if (x < bounds[0] || x > bounds[bounds.lastIndex]) return -1
+        for (i in 0 until bounds.size - 1) {
+            if (x >= bounds[i] && x <= bounds[i + 1]) {
+                return lineStarts[li] + i
+            }
+        }
+        return -1
+    }
+
     fun sameAs(other: PreeditTapArea?): Boolean {
         if (other == null) return false
         if (left != other.left || top != other.top ||
-            right != other.right || bottom != other.bottom
+            right != other.right || bottom != other.bottom ||
+            returnButtonLeft != other.returnButtonLeft
         ) return false
         if (lineCharBoundsX.size != other.lineCharBoundsX.size) return false
         for (i in lineCharBoundsX.indices) {
@@ -149,9 +178,11 @@ internal fun computePreeditBubbleGeometry(
     bottomGapPx: Float,
     screenMarginPx: Float,
     scale: Float = 1f,
+    /** 九键编辑态通栏模式：宽度撑满容器并预留右侧返回按钮区及底部游标指示空间。 */
+    fullWidthWithReturn: Boolean = false,
+    returnZoneWidthPx: Float = 0f,
+    extraBottomPaddingPx: Float = 0f,
 ): PreeditBubbleGeometry {
-    // 注意：textSize 是画笔状态。绘制（动画中的 scale）与上报（目标 scale）都先设再量，
-    // 二者都在主线程串行执行，共用一个实例不会互相干扰。
     paint.textSize = baseTextSizePx * scale
     val padScale = 1f + (scale - 1f) * 0.4f
     val hPad = baseHorizontalPaddingPx * padScale
@@ -161,8 +192,9 @@ internal fun computePreeditBubbleGeometry(
     val textHeight = fontMetrics.descent - fontMetrics.ascent
     val lineSpacing = textHeight * LINE_SPACING
 
-    // 可用文本宽：两侧各留安全边距 + 内边距，保证气泡整体不会越出容器
-    val maxTextWidth = max(1f, containerWidth - screenMarginPx * 2 - hPad * 2)
+    val fullAvailWidth = max(1f, containerWidth - screenMarginPx * 2)
+    val reservedRight = if (fullWidthWithReturn) returnZoneWidthPx else 0f
+    val maxTextWidth = max(1f, fullAvailWidth - hPad * 2 - reservedRight)
     val ranges = wrapPreeditLines(text, paint, maxTextWidth)
 
     val lines = ranges.mapIndexed { index, range ->
@@ -181,18 +213,16 @@ internal fun computePreeditBubbleGeometry(
     }
 
     val maxLineWidth = lines.maxOfOrNull { paint.measureText(it.text) } ?: 0f
-    val width = maxLineWidth + hPad * 2
+    val width = if (fullWidthWithReturn) fullAvailWidth else (maxLineWidth + hPad * 2)
     val contentHeight = textHeight + (lines.size - 1).coerceAtLeast(0) * lineSpacing
-    val height = contentHeight + vPad * 2
+    val height = contentHeight + vPad * 2 + (if (fullWidthWithReturn) extraBottomPaddingPx else 0f)
 
     return PreeditBubbleGeometry(
-        // 气泡贴候选栏左缘（原实现的 clamp 计算恒等于安全边距，这里显式写清）
-        left = screenMarginPx,
-        // 底部间隙：气泡底缘距候选栏顶缘 bottomGapPx
+        left = if (fullWidthWithReturn) 0f else screenMarginPx,
         top = -bottomGapPx - height,
-        width = width,
+        width = if (fullWidthWithReturn) containerWidth else width,
         height = height,
-        textLeft = screenMarginPx + hPad,
+        textLeft = (if (fullWidthWithReturn) 0f else screenMarginPx) + hPad,
         lines = lines,
         firstBaseline = vPad - fontMetrics.ascent,
         lineSpacing = lineSpacing,
@@ -212,8 +242,8 @@ private fun wrapPreeditLines(
     val out = ArrayList<IntRange>()
     var start = 0
     while (start < text.length) {
-        // 行首跳过音节分隔符（换行后不该以空格起头）
-        while (start < text.length && isPreeditSeparator(text[start])) start++
+        // 行首只跳过空格，保留音节分词撇号 `'`
+        while (start < text.length && text[start] == ' ') start++
         if (start >= text.length) break
 
         var end = start
@@ -240,9 +270,9 @@ private fun wrapPreeditLines(
             lineEnd = fit
         }
 
-        // 行尾不留分隔符
+        // 行尾只裁掉空白空格，保留显式/自动展示的音节撇号 `'`（如截图中的 wen'le'me）
         var trimmedEnd = lineEnd
-        while (trimmedEnd > start && isPreeditSeparator(text[trimmedEnd - 1])) trimmedEnd--
+        while (trimmedEnd > start && text[trimmedEnd - 1] == ' ') trimmedEnd--
         if (trimmedEnd > start) out.add(start until trimmedEnd)
         start = lineEnd
     }
@@ -253,7 +283,8 @@ private fun wrapPreeditLines(
 private fun isPreeditSeparator(ch: Char): Boolean = ch == '\'' || ch == ' '
 
 /**
- * 「显示串字符索引」→「编码位索引（第几位数字/字母）」：数分隔符之前有几个非分隔符字符。
+ * 「显示串字符索引」→「编码位索引（第几位字母）」：数分隔符之前有几个非分隔符字符。
+ * 供非九键方案（双拼等展开类方案）点击气泡换算 raw input 偏移使用。
  */
 fun preeditCharIndexToCodeIndex(displayText: String, charIndex: Int): Int {
     var count = 0
@@ -262,19 +293,4 @@ fun preeditCharIndexToCodeIndex(displayText: String, charIndex: Int): Int {
         if (!isPreeditSeparator(displayText[i])) count++
     }
     return count
-}
-
-/**
- * 「编码位索引」→「显示串字符索引」（气泡竖线位置）：第 n 个非分隔符字符的位置。
- * 超出编码位数返回 [displayText] 长度（竖线画在末尾，编辑态可见）；编码为空返回 -1。
- */
-fun codeIndexToPreeditCharIndex(displayText: String, codeIndex: Int): Int {
-    if (codeIndex < 0 || displayText.isEmpty()) return -1
-    var seen = 0
-    for (i in displayText.indices) {
-        if (isPreeditSeparator(displayText[i])) continue
-        if (seen == codeIndex) return i
-        seen++
-    }
-    return displayText.length
 }

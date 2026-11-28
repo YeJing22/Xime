@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kingzcheung.xime.handwriting.HandwritingCandidate
+import com.kingzcheung.xime.handwriting.handwritingDeleteCharCount
 import com.kingzcheung.xime.keyboard.KeyboardPage
 import com.kingzcheung.xime.rime.RimeEngine
 import com.kingzcheung.xime.keyboard.MainType
@@ -196,6 +197,9 @@ fun KeyboardView(
                 callbacks.onT9RefreshComposition?.invoke(composition, snapshots)
             },
             onRightCommitUndone = callbacks.onT9RightCommitUndone,
+            onEditPartialsUnfolded = { unfolded ->
+                callbacks.onT9EditPartialsUnfolded?.invoke(unfolded)
+            },
             candidateTransform = callbacks.onTCandidateTransform,
         )
     }
@@ -240,6 +244,7 @@ fun KeyboardView(
         }
     }
 
+    val localContext = LocalContext.current
     SideEffect {
         callbacks.onT9RightCandidateWillBeSelected = { pinyin, text, textLength ->
             // 返回 C++ T9RightCommitHandler 的 full_commit 权威标志，
@@ -263,20 +268,29 @@ fun KeyboardView(
         // 九键：折算成编码位（第几位数字）交给 T9 控制器（整串数字重建）；
         // 其余中文键盘（全键盘/五笔等）：交给服务层写 editingCaretPos——那边的
         // 插字/删字/横滑编辑链路本来就有，只缺「点哪儿」这个入口。
-        callbacks.onPreeditCodeTap = { displayCharIndex ->
+        callbacks.onPreeditCodeTap = { charCellIndex, boundaryIndex ->
             val text = candidateState.value.preeditText
-            if (text.isNotEmpty()) {
-                if (keyboardState is KeyboardLayoutState.T9Pinyin && !isKanaSchema(state.currentSchemaId)) {
-                    // partial commit 态下 preeditText 含已选汉字（非纯编码），
-                    // 此时编辑剩余数字会导致偏移错位与 partial 段脱节，跳过进入编辑态。
-                    if (text.none { it.code > 0x7E }) {
-                        val codeIndex = preeditCharIndexToCodeIndex(text, displayCharIndex)
-                        t9Controller.beginCodeEdit(codeIndex)
+            if (keyboardState is KeyboardLayoutState.T9Pinyin && !isKanaSchema(state.currentSchemaId)) {
+                val bubbleMode = SettingsPreferences.getInputTextLocation(localContext) !=
+                    SettingsPreferences.INPUT_TEXT_INPUT_BOX
+                if (bubbleMode && (text.isNotEmpty() || t9Controller.isCodeEditing)) {
+                    if (candidatePageExpanded) {
+                        viewModel.setCandidatePageExpanded(false)
                     }
-                } else {
-                    callbacks.onPreeditCaretSet?.invoke(displayCharIndex)
+                    val partials = callbacks.getT9PartialWords?.invoke().orEmpty()
+                    t9Controller.beginCodeEditFromTap(
+                        partials = partials,
+                        displayPreedit = text,
+                        tappedCharCell = charCellIndex,
+                        tappedBoundary = boundaryIndex,
+                    )
                 }
+            } else if (text.isNotEmpty()) {
+                callbacks.onPreeditCaretSet?.invoke(boundaryIndex)
             }
+        }
+        callbacks.onPreeditEditExit = {
+            t9Controller.exitCodeEditKeepComposition()
         }
         callbacks.onExitSingleCharFilter = {
             viewModel.setSingleCharFilter(false)
@@ -296,9 +310,12 @@ fun KeyboardView(
     val kbKey = KeysConfigHelper.getKeyboardKeyConfig()
     val longToColor: (Long) -> androidx.compose.ui.graphics.Color = { if (it > 0xFFFFFF) androidx.compose.ui.graphics.Color(it) else androidx.compose.ui.graphics.Color(0xFF000000 or it) }
     val keyboardBgColor = KeyboardThemes.getKeyboardBackgroundColor(state.themeId, state.isDarkTheme)
-    val keyBgColor = KeyboardThemes.getKeyBgColorOverride(state.themeId, state.isDarkTheme)
+    // 键帽不透明度：用配置里已按深浅主题解析好的值（浮动键盘一律不透明）
+    val keyGlassAlpha = if (state.isFloatingMode) 1f else state.glassKeyAlpha
+    val boardGlassAlpha = if (state.isFloatingMode) 1f else state.glassAlpha
+    val keyBgColor = (KeyboardThemes.getKeyBgColorOverride(state.themeId, state.isDarkTheme)
         ?: if (state.isDarkTheme) longToColor(kbColors.keyBgColorDark)
-        else longToColor(kbColors.keyBgColor)
+        else longToColor(kbColors.keyBgColor)).let { tintKeyForGlass(it, keyGlassAlpha, boardGlassAlpha) }
     val keyTextColor = KeyboardThemes.getKeyTextColorOverride(state.themeId, state.isDarkTheme)
         ?: if (state.isDarkTheme) longToColor(kbColors.keyTextColorDark)
         else longToColor(kbColors.keyTextColor)
@@ -310,11 +327,11 @@ fun KeyboardView(
     val keyTransparent = themeScheme.keyBackground?.transparent == true
     val specialKeyBgColor = if (keyTransparent) {
         androidx.compose.ui.graphics.Color.Transparent
-    } else if (state.isDarkTheme) {
+    } else (if (state.isDarkTheme) {
         kbColors.specialKeyBgColorDark?.let { longToColor(it) } ?: themeSpecialKeyColor
     } else {
         kbColors.specialKeyBgColor?.let { longToColor(it) } ?: themeSpecialKeyColor
-    }
+    }).let { tintKeyForGlass(it, keyGlassAlpha, boardGlassAlpha) }
     val specialKeyTextColor = KeyboardThemes.getSpecialKeyTextColorForBackground(
         specialKeyBgColor, keyTextColor
     )
@@ -532,6 +549,8 @@ fun KeyboardView(
                             ToolbarButton.QUICK_PHRASE -> ({ viewModel.showOverlay(OverlayRoute.Clipboard(1)) })
                             ToolbarButton.SYMBOL -> ({ viewModel.showOverlay(OverlayRoute.Symbol) })
                             ToolbarButton.SELECT_ALL -> ({ callbacks.onToolbarEditingAction?.invoke("select_all") })
+                            ToolbarButton.UNDO -> ({ callbacks.onToolbarEditingAction?.invoke("undo") })
+                            ToolbarButton.REDO -> ({ callbacks.onToolbarEditingAction?.invoke("redo") })
                             ToolbarButton.COPY -> ({ callbacks.onToolbarEditingAction?.invoke("copy") })
                             ToolbarButton.PASTE -> ({ callbacks.onToolbarEditingAction?.invoke("paste") })
                             ToolbarButton.HOME -> ({ callbacks.onToolbarEditingAction?.invoke("home") })
@@ -736,10 +755,7 @@ fun KeyboardView(
                     onPreeditTapArea = { area -> callbacks.onPreeditTapArea?.invoke(area) },
                 ),
                 inlineSuggestions = inlineSuggestions,
-                // 九键「点进编码改拼音串」：编辑光标 + 气泡可点（仅编码显示在候选栏时才有气泡）
-                codeEditDigitCaret = t9Controller.codeEditCaret,
-                // 编码「点进编辑」：九键走数字位编辑，其余中文键盘走 editingCaretPos。
-                // 英文/ASCII 不接（那边的插字分支本来就不生效）。
+                t9CodeEditState = t9Controller.codeEditState,
                 preeditTappable = candidateState.value.isComposing && !state.isAsciiMode,
                 // 九键造词模式常显状态：无编码时把顶部气泡显示为「〔造词中〕」。
                 // 之前只有 Toast，而 Toast 在 QQ/微信里被输入法窗口盖住 → 用户以为手势没反应。
@@ -1248,9 +1264,14 @@ fun KeyboardView(
                                     "delete" -> {
                                         when {
                                             handwritingActiveLen > 0 -> {
-                                                // 撤销当前字：删屏上活动区文本，清笔画重写
-                                                callbacks.onDeleteText?.invoke(handwritingActiveLen)
-                                                handwritingTail = handwritingTail.dropLast(handwritingActiveLen)
+                                                // 退格只删最后一个字（叠写时活动区可能有多个字），
+                                                // 并结束当前笔画窗口：剩余已上屏字不再参与替换
+                                                val del = handwritingDeleteCharCount(
+                                                    handwritingActiveLen,
+                                                    handwritingLastSegLen,
+                                                )
+                                                callbacks.onDeleteText?.invoke(del)
+                                                handwritingTail = handwritingTail.dropLast(del)
                                                 handwritingActiveLen = 0
                                                 handwritingLastSegLen = 0
                                                 handwritingCandidates = emptyList()
@@ -1315,7 +1336,9 @@ fun KeyboardView(
                                     val ok = callbacks.onHandwritingAutoCommit?.invoke(newTail, handwritingTail) ?: false
                                     handwritingTail = if (ok || handwritingTail.isEmpty()) newTail else ""
                                     handwritingActiveLen = segText.length
-                                    handwritingLastSegLen = segText.length
+                                    // 最后一段 = 候选栏当前显示的那个字，点选/退格都按它定位
+                                    handwritingLastSegLen =
+                                        segments.last().candidates.firstOrNull()?.char?.length ?: 1
                                     handwritingCandidates = segments.last().candidates.map { it.char }
                                     handwritingComments = emptyList()
                                 }
@@ -1326,9 +1349,15 @@ fun KeyboardView(
                             },
                             onUndoActive = {
                                 if (handwritingActiveLen > 0) {
-                                    callbacks.onDeleteText?.invoke(handwritingActiveLen)
-                                    handwritingTail = handwritingTail.dropLast(handwritingActiveLen)
+                                    // 撤笔至空：只撤销最后一个字，不整段清活动区
+                                    val del = handwritingDeleteCharCount(
+                                        handwritingActiveLen,
+                                        handwritingLastSegLen,
+                                    )
+                                    callbacks.onDeleteText?.invoke(del)
+                                    handwritingTail = handwritingTail.dropLast(del)
                                     handwritingActiveLen = 0
+                                    handwritingLastSegLen = 0
                                     handwritingCandidates = emptyList()
                                     handwritingComments = emptyList()
                                     handwritingClearSignal++

@@ -78,6 +78,13 @@ public:
     // 对应 Kotlin LETTER_TO_DIGIT 查表
     static char LetterToDigit(char c);
 
+    // 判断是否为合法完整拼音音节（小写无调，ü 以 v 表示）
+    bool IsValidSyllable(const std::string& pinyin) const;
+
+    // 将编辑后的拼音串（含可选分隔符 ' 或空格）切分为音节序列。
+    // 优先匹配完整合法音节，其次双字母声母 zh/ch/sh，最后单字母声母兜底。
+    std::vector<SyllableOption> SplitPinyinSyllables(const std::string& pinyin) const;
+
 private:
     T9PinyinMap();
 
@@ -92,6 +99,9 @@ private:
 
     // 编码→拼音映射（精确匹配，由 PINYIN_LIST 构建）
     std::unordered_map<std::string, std::vector<std::string>> code_to_pinyins_;
+
+    // 有效拼音快速查找集合
+    std::unordered_set<std::string> valid_syllables_;
 
     // pinyinToDigitCode 结果缓存（惰性填充，有效拼音结果才缓存）
     mutable std::unordered_map<std::string, std::string> pinyin_code_cache_;

@@ -115,11 +115,15 @@ public:
     // 批量替换 RIME 输入为完整拼音（对应 Kotlin onT9ReplaceFullPinyin）
     void ReplaceFullPinyin(const std::string& pinyin);
 
-    // ── 编码编辑（点进编码改拼音串）──
-    // 用整串数字重建输入模型：清空已选音节与分隔符（编码被改动后原锁定失效），
-    // 保留数字序列并整串重发给引擎。编辑态下每次插入/删除都走这里，
-    // 保证 buffer 与 RIME input 始终一致（否则下一次数字键会用旧 buffer 覆盖）。
-    void ReplaceDigitSequence(const std::string& digits);
+    // ── 编码编辑（26 键编辑已输入拼音串）──
+    // 编辑态实时预览：清空旧音节锁定与段状态，将纯拼音串发给 RIME 实时取候选。
+    void PreviewEditedPinyin(const std::string& pinyin);
+
+    // 退出编辑态写回九键：按已确认前缀词拼音（分号分隔）与编辑后的剩余拼音重建
+    // T9UndoModel + T9Buffer + T9StateMachine，保证后续按九键数字、右选、退格无缝衔接。
+    void CommitEditedPinyin(const std::string& committed_pinyins,
+                            const std::string& edited_pinyin,
+                            const std::string& prefix_hint_pinyin = "");
 
     // 两种清理模式：mode=0 (CLEAR_COMPOSITION_ONLY), mode=1 (CLEAR_ALL)
     void ClearComposition(int mode);

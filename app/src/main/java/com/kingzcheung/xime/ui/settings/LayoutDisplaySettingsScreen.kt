@@ -1,42 +1,30 @@
 package com.kingzcheung.xime.ui.settings
 
-import com.kingzcheung.xime.R
-
-import com.kingzcheung.xime.i18n.tr
-
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.twotone.Comment
-import androidx.compose.material.icons.automirrored.twotone.Input
-import androidx.compose.material.icons.automirrored.twotone.ViewList
-import androidx.compose.material.icons.twotone.AlignVerticalBottom
-import androidx.compose.material.icons.twotone.Dialpad
-import androidx.compose.material.icons.twotone.FormatSize
-import androidx.compose.material.icons.twotone.Keyboard
-import androidx.compose.material.icons.twotone.ScreenRotation
-import androidx.compose.material.icons.twotone.Storefront
-import androidx.compose.material.icons.twotone.TextFields
-import androidx.compose.material.icons.twotone.ViewAgenda
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -52,16 +40,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.kingzcheung.xime.R
+import com.kingzcheung.xime.i18n.tr
 import com.kingzcheung.xime.settings.SettingsPreferences
 import kotlin.math.roundToInt
 
 /**
  * 「布局与显示」。
  *
- * 结构按键盘的视觉栈排：键盘 → 候选栏 → 输入框。**每一个看得见效果的选项都自带一张预览**
- * （横屏分体、贴底显示、键面字号、候选字号、每页候选数、编码注释、编码位置），七张预览共用
- * [SettingsPreviewFrame] 的外框与样例文案，所以样式统一、位置固定，但每张只反映它自己那一项：
- * 调字号就看候选字，调密度就看候选数，不必在几项之间来回对照。
+ * 一卡一项：卡片里只有「标题 → 预览 → 控件」三层，没有组内分割线、没有行首图标，
+ * 预览永远紧贴它所属的那一项，避免出现"这图到底是谁的"以及图标+分割线的重复噪音。
+ * 提示文案只保留真正需要说明的短句，能由预览表达的一律不写。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,7 +63,6 @@ fun LayoutDisplaySettingsContent(
     val pageSizePref = SettingsPreferences.getPageSize(context)
         .takeIf { it > 0 } ?: SettingsPreferences.DEFAULT_PAGE_SIZE
 
-    // —— 所有可调项的当前值：控件写入、本项预览读取 ——
     var hardwareKeyboardDetection by remember {
         mutableStateOf(SettingsPreferences.isHardwareKeyboardDetectionEnabled(context))
     }
@@ -99,6 +87,15 @@ fun LayoutDisplaySettingsContent(
     }
     var autoNumberKeyboard by remember {
         mutableStateOf(SettingsPreferences.isAutoNumberKeyboardEnabled(context))
+    }
+    var autoPairSymbolsEnabled by remember {
+        mutableStateOf(SettingsPreferences.isAutoPairSymbolsEnabled(context))
+    }
+    var cursorActivation by remember {
+        mutableFloatStateOf(SettingsPreferences.getCursorDragActivationDp(context).toFloat())
+    }
+    var cursorStep by remember {
+        mutableFloatStateOf(SettingsPreferences.getCursorDragStepDp(context).toFloat())
     }
 
     Scaffold(
@@ -127,98 +124,235 @@ fun LayoutDisplaySettingsContent(
                 .padding(paddingValues)
                 .padding(horizontal = 16.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                SettingsSection(title = tr(R.string.s_jianpanbuju), content = {
-                    SettingsToggleItem(
-                        icon = Icons.TwoTone.Keyboard,
-                        title = tr(R.string.s_shitijianpanjiance),
-                        subtitle = tr(R.string.s_guanbihoubujianceshitijianpan_6aaf1),
-                        checked = hardwareKeyboardDetection,
-                        onCheckedChange = { enabled ->
-                            hardwareKeyboardDetection = enabled
-                            SettingsPreferences.setHardwareKeyboardDetectionEnabled(context, enabled)
-                        }
-                    )
-                    SectionDivider()
-                    SettingsToggleItem(
-                        icon = Icons.TwoTone.ScreenRotation,
-                        title = tr(R.string.s_hengpingshiyongfentijianpan),
-                        subtitle = tr(R.string.s_guanbihou_hengpingjiangxianshi_e98c9),
-                        checked = landscapeSplitKeyboard,
-                        onCheckedChange = { enabled ->
-                            landscapeSplitKeyboard = enabled
-                            SettingsPreferences.setLandscapeSplitKeyboardEnabled(context, enabled)
-                        },
-                        footer = { SplitKeyboardPreview(splitEnabled = landscapeSplitKeyboard) }
-                    )
-                    SectionDivider()
-                    SettingsToggleItem(
-                        icon = Icons.TwoTone.AlignVerticalBottom,
-                        title = tr(R.string.s_jianpantiedixianshi),
-                        subtitle = tr(R.string.s_yincangdibudaohanglanhuoshoush_daf00),
-                        checked = keyboardFlushBottom,
-                        onCheckedChange = { enabled ->
-                            keyboardFlushBottom = enabled
-                            SettingsPreferences.setKeyboardFlushBottom(context, enabled)
-                        },
-                        footer = { FlushBottomPreview(flushBottom = keyboardFlushBottom) }
-                    )
-                    SectionDivider()
-                    // 26 键字母字号档位：只作用于 26 键的字母键，九键与功能键不受影响
-                    SettingsSliderItem(
-                        icon = Icons.TwoTone.TextFields,
-                        title = tr(R.string.s_qwerty_letter_size),
-                        valueText = "${SettingsPreferences.qwertyLetterSizePercent(letterSizeLevel)}%",
-                        value = letterSizeLevel.toFloat(),
-                        onValueChange = { letterSizeLevel = it.roundToInt() },
-                        onValueChangeFinished = {
-                            SettingsPreferences.setQwertyLetterSizeLevel(context, letterSizeLevel)
-                        },
-                        valueRange = letterSizeLevels.first.toFloat()..letterSizeLevels.last.toFloat(),
-                        steps = letterSizeLevels.last - letterSizeLevels.first - 1,
-                        rangeStartLabel = "${SettingsPreferences.qwertyLetterSizePercent(letterSizeLevels.first)}%",
-                        rangeEndLabel = "${SettingsPreferences.qwertyLetterSizePercent(letterSizeLevels.last)}%",
-                        footer = {
-                            KeycapPreview(
-                                letterScale = SettingsPreferences
-                                    .qwertyLetterSizePercent(letterSizeLevel) / 100f
-                            )
-                        }
-                    )
-                    SectionDivider()
-                    SettingsItem(
-                        icon = Icons.TwoTone.Storefront,
-                        title = tr(R.string.s_bujushichang),
-                        subtitle = tr(R.string.s_qushangdiangengduobuju),
-                        onClick = onNavigateToMarket,
-                        showArrow = true,
-                    )
-                    SectionDivider()
-                    // 我方：符号自动成对
-                    var autoPairSymbolsEnabled by remember {
-                        mutableStateOf(SettingsPreferences.isAutoPairSymbolsEnabled(context))
+                SettingCard(
+                    title = tr(R.string.s_shitijianpanjiance),
+                    subtitle = tr(R.string.s_guanbihoubujianceshitijianpan_6aaf1),
+                    onClick = {
+                        val enabled = !hardwareKeyboardDetection
+                        hardwareKeyboardDetection = enabled
+                        SettingsPreferences.setHardwareKeyboardDetectionEnabled(context, enabled)
+                    },
+                    trailing = {
+                        SettingSwitch(
+                            checked = hardwareKeyboardDetection,
+                            onCheckedChange = { enabled ->
+                                hardwareKeyboardDetection = enabled
+                                SettingsPreferences.setHardwareKeyboardDetectionEnabled(
+                                    context, enabled
+                                )
+                            }
+                        )
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "符号自动成对",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = "输入左符号（如（、[、{）时自动补全右符号并把光标移到中间",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                )
+            }
+
+            item {
+                SettingCard(
+                    title = tr(R.string.s_hengpingshiyongfentijianpan),
+                    onClick = {
+                        val enabled = !landscapeSplitKeyboard
+                        landscapeSplitKeyboard = enabled
+                        SettingsPreferences.setLandscapeSplitKeyboardEnabled(context, enabled)
+                    },
+                    trailing = {
+                        SettingSwitch(
+                            checked = landscapeSplitKeyboard,
+                            onCheckedChange = { enabled ->
+                                landscapeSplitKeyboard = enabled
+                                SettingsPreferences.setLandscapeSplitKeyboardEnabled(
+                                    context, enabled
+                                )
+                            }
+                        )
+                    },
+                    content = { SplitKeyboardPreview(splitEnabled = landscapeSplitKeyboard) }
+                )
+            }
+
+            item {
+                SettingCard(
+                    title = tr(R.string.s_jianpantiedixianshi),
+                    onClick = {
+                        val enabled = !keyboardFlushBottom
+                        keyboardFlushBottom = enabled
+                        SettingsPreferences.setKeyboardFlushBottom(context, enabled)
+                    },
+                    trailing = {
+                        SettingSwitch(
+                            checked = keyboardFlushBottom,
+                            onCheckedChange = { enabled ->
+                                keyboardFlushBottom = enabled
+                                SettingsPreferences.setKeyboardFlushBottom(context, enabled)
+                            }
+                        )
+                    },
+                    content = { FlushBottomPreview(flushBottom = keyboardFlushBottom) }
+                )
+            }
+
+            item {
+                SettingCard(
+                    title = tr(R.string.s_qwerty_letter_size),
+                    value = "${SettingsPreferences.qwertyLetterSizePercent(letterSizeLevel)}%",
+                    content = {
+                        KeycapPreview(
+                            letterScale = SettingsPreferences
+                                .qwertyLetterSizePercent(letterSizeLevel) / 100f
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Slider(
+                            value = letterSizeLevel.toFloat(),
+                            onValueChange = { letterSizeLevel = it.roundToInt() },
+                            onValueChangeFinished = {
+                                SettingsPreferences.setQwertyLetterSizeLevel(context, letterSizeLevel)
+                            },
+                            valueRange = letterSizeLevels.first.toFloat()..letterSizeLevels.last.toFloat(),
+                            steps = letterSizeLevels.last - letterSizeLevels.first - 1,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                )
+            }
+
+            item {
+                SettingCard(
+                    title = tr(R.string.s_houxuanzidaxiao),
+                    value = "${candidateTextSize.roundToInt()}sp",
+                    content = {
+                        // 字号与编码注释共用这张预览：两项都只影响"候选长什么样"
+                        CandidateLinePreview(
+                            candidateTextSize = candidateTextSize.roundToInt(),
+                            candidateCount = 4,
+                            showComments = showComments,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Slider(
+                            value = candidateTextSize,
+                            onValueChange = { candidateTextSize = it },
+                            onValueChangeFinished = {
+                                SettingsPreferences.setCandidateTextSize(
+                                    context, candidateTextSize.roundToInt()
+                                )
+                            },
+                            // 我方：上限放宽到 32sp（上游压到 22sp，大屏上不够用）
+                            valueRange = 12f..32f,
+                            steps = 19,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                )
+            }
+
+            item {
+                SettingCard(
+                    title = tr(R.string.s_bianmazhushi),
+                    subtitle = tr(R.string.s_zaihouxuancipangxianshiduiying_de529),
+                    onClick = {
+                        val show = !showComments
+                        showComments = show
+                        SettingsPreferences.setShowCandidateComments(context, show)
+                    },
+                    trailing = {
+                        SettingSwitch(
+                            checked = showComments,
+                            onCheckedChange = { show ->
+                                showComments = show
+                                SettingsPreferences.setShowCandidateComments(context, show)
+                            }
+                        )
+                    }
+                )
+            }
+
+            item {
+                SettingCard(
+                    title = tr(R.string.s_meiyehouxuancishu),
+                    value = tr(R.string.s_ge, pageSize.roundToInt()),
+                    content = {
+                        Slider(
+                            value = pageSize,
+                            onValueChange = { pageSize = it },
+                            onValueChangeFinished = {
+                                SettingsPreferences.setPageSize(context, pageSize.roundToInt())
+                            },
+                            valueRange = 5f..50f,
+                            steps = 44,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                )
+            }
+
+            item {
+                val codeInInputBox =
+                    inputTextLocation == SettingsPreferences.INPUT_TEXT_INPUT_BOX
+                SettingCard(
+                    title = tr(R.string.s_bianmaxianshi_zai_shurukuang),
+                    subtitle = tr(R.string.s_guanbishi_xianshi_zai_houxuanlan),
+                    onClick = {
+                        val toInputBox = !codeInInputBox
+                        inputTextLocation = if (toInputBox) {
+                            SettingsPreferences.INPUT_TEXT_INPUT_BOX
+                        } else {
+                            SettingsPreferences.INPUT_TEXT_CANDIDATE_BAR
                         }
-                        Switch(
+                        SettingsPreferences.setInputTextLocation(context, inputTextLocation)
+                    },
+                    trailing = {
+                        SettingSwitch(
+                            checked = codeInInputBox,
+                            onCheckedChange = { toInputBox ->
+                                inputTextLocation = if (toInputBox) {
+                                    SettingsPreferences.INPUT_TEXT_INPUT_BOX
+                                } else {
+                                    SettingsPreferences.INPUT_TEXT_CANDIDATE_BAR
+                                }
+                                SettingsPreferences.setInputTextLocation(
+                                    context, inputTextLocation
+                                )
+                            }
+                        )
+                    },
+                    content = { CodePositionPreview(codeInInputBox = codeInInputBox) }
+                )
+            }
+
+            item {
+                SettingCard(
+                    title = tr(R.string.s_shuzikuangzidongshuzijianpan),
+                    subtitle = tr(R.string.s_jinruhaoma_yanzhengmadengshuzi_1aed9),
+                    onClick = {
+                        val enabled = !autoNumberKeyboard
+                        autoNumberKeyboard = enabled
+                        SettingsPreferences.setAutoNumberKeyboardEnabled(context, enabled)
+                    },
+                    trailing = {
+                        SettingSwitch(
+                            checked = autoNumberKeyboard,
+                            onCheckedChange = { enabled ->
+                                autoNumberKeyboard = enabled
+                                SettingsPreferences.setAutoNumberKeyboardEnabled(context, enabled)
+                            }
+                        )
+                    }
+                )
+            }
+
+            // 我方：符号自动成对
+            item {
+                SettingCard(
+                    title = "符号自动成对",
+                    subtitle = "输入左符号（如（、[、{）时自动补全右符号并把光标移到中间",
+                    onClick = {
+                        val enabled = !autoPairSymbolsEnabled
+                        autoPairSymbolsEnabled = enabled
+                        SettingsPreferences.setAutoPairSymbolsEnabled(context, enabled)
+                    },
+                    trailing = {
+                        SettingSwitch(
                             checked = autoPairSymbolsEnabled,
                             onCheckedChange = { enabled ->
                                 autoPairSymbolsEnabled = enabled
@@ -226,243 +360,165 @@ fun LayoutDisplaySettingsContent(
                             }
                         )
                     }
-                })
+                )
             }
 
             // 我方：光标滑动灵敏度（触发距离 / 每格距离）
             item {
-                SettingsSection(title = "光标滑动", content = {
-                    val cursorActivationPref = SettingsPreferences.getCursorDragActivationDp(context)
-                    var cursorActivation by remember(cursorActivationPref) {
-                        mutableStateOf(cursorActivationPref.toFloat())
-                    }
-                    val cursorStepPref = SettingsPreferences.getCursorDragStepDp(context)
-                    var cursorStep by remember(cursorStepPref) {
-                        mutableStateOf(cursorStepPref.toFloat())
-                    }
-
-                    Column(
-                        modifier = Modifier.padding(16.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "触发距离",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "${cursorActivation.toInt()} dp",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
+                SettingCard(
+                    title = "光标滑动 · 触发距离",
+                    subtitle = "在键盘上横向滑动多远才开始移动光标，越小越跟手（默认 30dp，原为 60dp）",
+                    value = "${cursorActivation.roundToInt()} dp",
+                    content = {
                         Slider(
                             value = cursorActivation,
                             onValueChange = { cursorActivation = it },
                             onValueChangeFinished = {
                                 SettingsPreferences.setCursorDragActivationDp(
-                                    context, cursorActivation.toInt()
+                                    context, cursorActivation.roundToInt()
                                 )
                             },
                             valueRange = SettingsPreferences.MIN_CURSOR_DRAG_ACTIVATION_DP.toFloat()..
                                 SettingsPreferences.MAX_CURSOR_DRAG_ACTIVATION_DP.toFloat(),
                             steps = SettingsPreferences.MAX_CURSOR_DRAG_ACTIVATION_DP -
-                                SettingsPreferences.MIN_CURSOR_DRAG_ACTIVATION_DP - 1
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "在键盘上横向滑动多远才开始移动光标，越小越跟手（默认 30dp，原为 60dp）",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                SettingsPreferences.MIN_CURSOR_DRAG_ACTIVATION_DP - 1,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
+                )
+            }
 
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 16.dp),
-                        thickness = 0.5.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                    )
-
-                    Column(
-                        modifier = Modifier.padding(16.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "每格距离",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "${cursorStep.toInt()} dp",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
+            item {
+                SettingCard(
+                    title = "光标滑动 · 每格距离",
+                    subtitle = "光标每移动一个字符所需的横向距离，越小走得越快（默认 25dp）",
+                    value = "${cursorStep.roundToInt()} dp",
+                    content = {
                         Slider(
                             value = cursorStep,
                             onValueChange = { cursorStep = it },
                             onValueChangeFinished = {
-                                SettingsPreferences.setCursorDragStepDp(context, cursorStep.toInt())
+                                SettingsPreferences.setCursorDragStepDp(
+                                    context, cursorStep.roundToInt()
+                                )
                             },
                             valueRange = SettingsPreferences.MIN_CURSOR_DRAG_STEP_DP.toFloat()..
                                 SettingsPreferences.MAX_CURSOR_DRAG_STEP_DP.toFloat(),
                             steps = SettingsPreferences.MAX_CURSOR_DRAG_STEP_DP -
-                                SettingsPreferences.MIN_CURSOR_DRAG_STEP_DP - 1
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "光标每移动一个字符所需的横向距离，越小走得越快（默认 25dp）",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                SettingsPreferences.MIN_CURSOR_DRAG_STEP_DP - 1,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
-                })
+                )
             }
 
             item {
-                SettingsSection(title = tr(R.string.s_houxuanci), content = {
-                    SettingsSliderItem(
-                        icon = Icons.TwoTone.FormatSize,
-                        title = tr(R.string.s_houxuanzidaxiao),
-                        valueText = "${candidateTextSize.roundToInt()}sp",
-                        value = candidateTextSize,
-                        onValueChange = { candidateTextSize = it },
-                        onValueChangeFinished = {
-                            SettingsPreferences.setCandidateTextSize(
-                                context, candidateTextSize.roundToInt()
-                            )
-                        },
-                        // 我方：上限放宽到 32sp（上游 alpha.6 压到 22sp，大屏上不够用）
-                        valueRange = 12f..32f,
-                        steps = 19,
-                        rangeStartLabel = "12sp",
-                        rangeEndLabel = "32sp",
-                        footer = {
-                            // 只变字号：候选数与注释固定，避免看不出是本项还是别项在起作用
-                            CandidateLinePreview(
-                                candidateTextSize = candidateTextSize.roundToInt(),
-                                candidateCount = 4,
-                                showComments = false,
-                            )
-                        }
-                    )
-                    SectionDivider()
-                    SettingsToggleItem(
-                        icon = Icons.AutoMirrored.TwoTone.Comment,
-                        title = tr(R.string.s_bianmazhushi),
-                        subtitle = tr(R.string.s_zaihouxuancipangxianshiduiying_de529),
-                        checked = showComments,
-                        onCheckedChange = { show ->
-                            showComments = show
-                            SettingsPreferences.setShowCandidateComments(context, show)
-                        },
-                        footer = {
-                            CandidateLinePreview(
-                                candidateTextSize = 18,
-                                candidateCount = 4,
-                                showComments = showComments,
-                            )
-                        }
-                    )
-                    SectionDivider()
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)
-                    ) {
-                        Text(
-                            text = tr(R.string.s_bianmaxianshi),
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = tr(R.string.s_xuanzeshurubianmadexianshiweizhi),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                SettingCard(
+                    title = tr(R.string.s_bujushichang),
+                    onClick = onNavigateToMarket,
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    SettingsRadioItem(
-                        icon = Icons.AutoMirrored.TwoTone.Input,
-                        title = tr(R.string.s_xianshizaishurukuang),
-                        selected = inputTextLocation == SettingsPreferences.INPUT_TEXT_INPUT_BOX,
-                        onSelect = {
-                            inputTextLocation = SettingsPreferences.INPUT_TEXT_INPUT_BOX
-                            SettingsPreferences.setInputTextLocation(
-                                context, SettingsPreferences.INPUT_TEXT_INPUT_BOX
-                            )
-                        }
-                    )
-                    SettingsRadioItem(
-                        icon = Icons.TwoTone.ViewAgenda,
-                        title = tr(R.string.s_xianshizaihouxuanlan),
-                        selected = inputTextLocation == SettingsPreferences.INPUT_TEXT_CANDIDATE_BAR,
-                        onSelect = {
-                            inputTextLocation = SettingsPreferences.INPUT_TEXT_CANDIDATE_BAR
-                            SettingsPreferences.setInputTextLocation(
-                                context, SettingsPreferences.INPUT_TEXT_CANDIDATE_BAR
-                            )
-                        }
-                    )
-                    Box(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
-                        // 两个容器同框：编码落在输入框还是候选栏，一眼可见
-                        CodePositionPreview(
-                            codeInInputBox = inputTextLocation ==
-                                SettingsPreferences.INPUT_TEXT_INPUT_BOX
-                        )
-                    }
-                    SectionDivider()
-                    SettingsSliderItem(
-                        icon = Icons.AutoMirrored.TwoTone.ViewList,
-                        title = tr(R.string.s_meiyehouxuancishu),
-                        valueText = tr(R.string.s_ge, pageSize.roundToInt()),
-                        value = pageSize,
-                        onValueChange = { pageSize = it },
-                        onValueChangeFinished = {
-                            SettingsPreferences.setPageSize(context, pageSize.roundToInt())
-                        },
-                        valueRange = 5f..50f,
-                        steps = 44,
-                        subtitle = tr(R.string.s_xiugaihouxudaofanganshezhizhon_603c8),
-                        footer = {
-                            // 只变数量：字号固定 18sp
-                            CandidateLinePreview(
-                                candidateTextSize = 18,
-                                candidateCount = pageSize.roundToInt(),
-                                showComments = false,
-                            )
-                        }
-                    )
-                })
-            }
-
-            item {
-                SettingsSection(title = tr(R.string.s_shurukuangshipei), content = {
-                    SettingsToggleItem(
-                        icon = Icons.TwoTone.Dialpad,
-                        title = tr(R.string.s_shuzikuangzidongshuzijianpan),
-                        subtitle = tr(R.string.s_jinruhaoma_yanzhengmadengshuzi_1aed9),
-                        checked = autoNumberKeyboard,
-                        onCheckedChange = { enabled ->
-                            autoNumberKeyboard = enabled
-                            SettingsPreferences.setAutoNumberKeyboardEnabled(context, enabled)
-                        }
-                    )
-                })
+                )
             }
         }
     }
 }
 
-/** 组内分割线：与主设置页一致，从图标右缘起缩进（40dp 图标 + 16dp 行内边距）。 */
+/**
+ * 一项一张卡：标题（可带当前值/开关）+ 可选的预览与控件。
+ *
+ * 卡片本身可点（[onClick]）时整块都能触发，和右上角的开关等价。
+ */
 @Composable
-private fun SectionDivider() {
-    HorizontalDivider(
-        modifier = Modifier.padding(start = 56.dp),
-        thickness = 0.5.dp,
-        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+private fun SettingCard(
+    title: String,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    value: String? = null,
+    onClick: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    content: (@Composable ColumnScope.() -> Unit)? = null,
+) {
+    val body: @Composable ColumnScope.() -> Unit = {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = settingsSecondaryColor()
+                    )
+                }
+            }
+            if (value != null) {
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            if (trailing != null) {
+                if (value != null) Spacer(modifier = Modifier.width(10.dp))
+                trailing()
+            }
+        }
+        if (content != null) {
+            Spacer(modifier = Modifier.height(12.dp))
+            content()
+        }
+    }
+
+    val cardModifier = modifier.fillMaxWidth()
+    // 与设置首页 SettingsSection 同一套卡片规格：surfaceContainerLow + 12dp 圆角 + 零阴影
+    val shape = RoundedCornerShape(12.dp)
+    val color = MaterialTheme.colorScheme.surfaceContainerLow
+    val inner: @Composable () -> Unit = {
+        Column(modifier = Modifier.padding(16.dp)) { body() }
+    }
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = cardModifier,
+            shape = shape,
+            color = color,
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            content = inner
+        )
+    } else {
+        Surface(
+            modifier = cardModifier,
+            shape = shape,
+            color = color,
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            content = inner
+        )
+    }
+}
+
+@Composable
+private fun SettingSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        colors = SwitchDefaults.colors(
+            checkedThumbColor = MaterialTheme.colorScheme.primary,
+            checkedTrackColor = MaterialTheme.colorScheme.primaryContainer
+        )
     )
 }

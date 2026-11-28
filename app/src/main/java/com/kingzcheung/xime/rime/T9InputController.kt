@@ -41,6 +41,8 @@ class T9InputController(
     private val rimeEngine: RimeEngine = RimeEngine.getInstance(),
     private val onCompositionRefresh: ((RimeComposition, List<com.kingzcheung.xime.service.T9CandidateInjection>) -> Unit)? = null,
     private val onRightCommitUndone: ((Int) -> Unit)? = null,
+    /** 编辑态退格把已选词还原回拼音时回调，供服务层同步移除 t9PartialSegments 并回滚调频。 */
+    private val onEditPartialsUnfolded: ((List<T9EditPartialWord>) -> Unit)? = null,
     /** 候选词变换（hotPath 插件能力）：后台取数后、post 主线程前同步调用
      *  （阻塞至多 15ms，主线程零等待）；返回带引擎锚点的插件候选注入列表
      *  （text 追加项），引擎结果原样使用（T9 不支持引擎引用替换）。null = 不干预。 */
@@ -50,34 +52,6 @@ class T9InputController(
         private const val TAG = "T9InputController"
         const val CLEAR_COMPOSITION_ONLY = "clear_composition"
         const val CLEAR_ALL = "clear_all"
-
-        /** 字母 → 九键数字位（ü/v 归 8，与 nv / lv 的读音一致）。 */
-        private fun letterToDigit(c: Char): Char? = when (c.lowercaseChar()) {
-            in 'a'..'c' -> '2'
-            in 'd'..'f' -> '3'
-            in 'g'..'i' -> '4'
-            in 'j'..'l' -> '5'
-            in 'm'..'o' -> '6'
-            in 'p'..'s' -> '7'
-            in 't'..'v', 'ü' -> '8'
-            in 'w'..'z' -> '9'
-            else -> null
-        }
-
-        /**
-         * 把 RIME 输入串折算成纯数字编码。
-         * 输入串形如 `liu'yu'7464`（已锁定音节是字母、未分配段是数字），
-         * 折算后为 `548987464`，与 T9Buffer.digit_sequence 等长同位。
-         */
-        fun toDigitSequence(input: String): String = buildString {
-            for (c in input) {
-                when {
-                    c.isDigit() -> append(c)
-                    c == '\'' || c == ' ' -> Unit
-                    else -> letterToDigit(c)?.let { append(it) }
-                }
-            }
-        }
     }
 
     enum class LeftPanelState { IDLE, INPUT, SELECTION }
@@ -335,9 +309,8 @@ class T9InputController(
     }
 
     fun onDigitPressed(digit: String) {
-        // 编码编辑态：数字键=在这条编码的光标处插一位，不另起新输入
-        if (editCaretInternal >= 0) {
-            enqueue { insertDigitAtEditCaret(digit) }
+        if (editStateInternal.active && digit.isNotEmpty()) {
+            onEditDigitPressed(digit[0])
             return
         }
         val code = digit[0].code
@@ -352,8 +325,10 @@ class T9InputController(
     }
 
     fun onChoiceSelected(option: SyllableOption) {
-        // 左栏选音节＝重建音节边界，编辑态随之结束
-        endCodeEdit()
+        if (editStateInternal.active) {
+            onEditLeftOptionSelected(option.pinyin)
+            return
+        }
         enqueue {
             rimeEngine.t9SelectPinyinDirect(option.pinyin, option.digitLength)
             rimeEngine.t9FlushRimeInput()
@@ -376,9 +351,18 @@ class T9InputController(
         candidateText: String? = null,
         candidateTextLength: Int = 0,
     ): Boolean {
-        // 点候选＝退出编码编辑
-        endCodeEdit()
         awaitT9Queue()
+        val editSnap = editStateInternal
+        if (editSnap.active) {
+            endCodeEdit()
+            if (editSnap.partials.isNotEmpty() || editSnap.rimeQueryInput.isNotEmpty()) {
+                rimeEngine.t9CommitEditedPinyin(
+                    committedPinyins = editSnap.joinedPartialPinyins(),
+                    editedPinyin = editSnap.rimeQueryInput,
+                    prefixHintPinyin = candidatePinyin ?: "",
+                )
+            }
+        }
         val isFullCommit = if (candidatePinyin != null) {
             val result = rimeEngine.t9SelectCandidate(candidatePinyin, candidateText, candidateTextLength)
             rimeEngine.t9FlushRimeInput()
@@ -408,15 +392,9 @@ class T9InputController(
      * @param callback 在 Main 线程调用，参数为退格结果。
      */
     fun onDeleted(callback: (DeleteResult) -> Unit) {
-        // 编码编辑态：退格删光标前一位，绝不转发去删上屏文字。
-        // 组合已被别的路径结束（引擎输入为空）时先退出编辑，落回普通退格。
-        if (editCaretInternal >= 0) {
-            if (currentDigitSequence().isEmpty()) {
-                endCodeEdit()
-            } else {
-                enqueue { deleteAtEditCaret(callback) }
-                return
-            }
+        if (editStateInternal.active) {
+            onEditBackspace(callback)
+            return
         }
         val shouldLaunch = synchronized(deleteCoalesceLock) {
             if (deleteJobActive) {
@@ -544,139 +522,249 @@ class T9InputController(
 
     fun isSelectedOptionInCurrentCandidates(): Boolean = selectedOption in firstOptions
 
-    // ── 编码编辑（点进编码改拼音串）──────────────────────────────────────────
-    //
-    // 九键的输入单位是数字，所以「字母级编辑」在九键上体现为：光标可以停在任意两个
-    // 字母之间，按数字键就在该位置插入一位编码、退格就删掉一位。显示层的字母由 RIME
-    // 用候选注释渲染，与数字位一一对应，因此「显示第几个字母」==「第几位数字」。
-    //
-    // 编辑期间不能用 processKey 逐位 replay（会触发 N 次 compose），改为整串重建：
-    // 直接把改好的数字串交给 ReplaceDigitSequence，一次 set_input 完成。
-    // 代价是已选音节/分隔符被清空——编码被改动后原音节边界本来就不再成立。
+    // ── 编码编辑（九键原位智能编辑 + 左栏联动）──────────────────────────────
 
-    /** 当前编码的纯数字序列（字母音节折算成数字、丢弃分隔符），编辑态定位用。 */
-    fun currentDigitSequence(): String = toDigitSequence(cachedInput)
-
-    /**
-     * 编辑态光标（以编码位/数字位计，-1 = 非编辑态）。Compose 状态：气泡竖线按它重绘。
-     *
-     * 权威值在 [editCaretInternal]（队列内读写，保证连按不串位），这里只是给 UI 的镜像。
-     */
-    var codeEditCaret by mutableStateOf(-1)
+    /** 九键原位编辑态 UI 快照（含前缀已选词、紧凑拼音串、光标及左栏联动候选）。 */
+    var codeEditState by mutableStateOf(T9CodeEditState.INACTIVE)
         private set
 
-    val isCodeEditing: Boolean get() = codeEditCaret >= 0
+    val isCodeEditing: Boolean get() = codeEditState.active
 
-    /** 队列内权威光标值（@Volatile：主线程只读判断是否在编辑态）。 */
     @Volatile
-    private var editCaretInternal: Int = -1
+    private var editStateInternal: T9CodeEditState = T9CodeEditState.INACTIVE
 
-    /** 编辑中的整串数字（进入编辑态时快照，编辑期间以它为唯一真源，不回读引擎）。 */
-    @Volatile
-    private var editDigits: String? = null
-
-    /**
-     * 进入编码编辑态，光标停在第 [digitIndex] 位之前（0..位数）。
-     *
-     * 编码改过之后原音节边界不再成立，因此把当前输入串整体折算成数字序列作为编辑基准
-     * （已锁定的字母音节同样折算），后续按位插入/删除后整串重建。
-     */
-    fun beginCodeEdit(digitIndex: Int) {
-        val digits = currentDigitSequence()
-        if (digits.isEmpty()) return
-        val at = digitIndex.coerceIn(0, digits.length)
-        editDigits = digits
-        editCaretInternal = at
-        codeEditCaret = at
-        FileLogger.d(TAG, "code edit: begin caret=$at digits='$digits'")
-    }
-
-    /** 退出编码编辑态（上屏/选候选/上滑清空/换方案等一切非编辑操作）。 */
-    fun endCodeEdit() {
-        if (editCaretInternal < 0 && codeEditCaret < 0) return
-        // 权威值同步清（可能从后台线程调用），Compose 镜像只在主线程写
-        editCaretInternal = -1
-        editDigits = null
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            codeEditCaret = -1
+    /** 将编辑态左栏候选同步到九键面板的 firstOptions / leftPanelState / selectedOption。 */
+    private fun applyEditLeftRailOnMain(state: T9CodeEditState) {
+        if (!state.active) return
+        if (state.leftOptions.isEmpty()) {
+            firstOptions = emptyList()
+            leftPanelState = LeftPanelState.IDLE
+            selectedOption = null
+            selectionCandidateDigits = null
+            leftColumnLocked = false
         } else {
-            mainHandler.post { codeEditCaret = -1 }
+            val mapped = state.leftOptions.map { SyllableOption(it.label, it.slotEnd - it.slotStart) }
+            firstOptions = mapped
+            val sel = state.selectedLeftLabel?.let { lbl -> mapped.firstOrNull { it.pinyin == lbl } }
+            selectedOption = sel
+            leftPanelState = if (sel != null) LeftPanelState.SELECTION else LeftPanelState.INPUT
+            selectionCandidateDigits = null
+            leftColumnLocked = false
         }
     }
 
     /**
-     * 编辑态横向滑动移光标。返回 true = 已消费（调用方不再去移编辑器光标）。
-     * 越界钳制而不退出编辑态：滑到头继续滑不会掉出编辑。
+     * 点击气泡进入九键原位编辑态（或已在编辑态时重定位光标/选中已选词块）。
      */
-    fun moveCodeEditCaret(delta: Int): Boolean {
-        val at = editCaretInternal
-        if (at < 0) return false
-        val digits = editDigits ?: return false
-        val target = (at + delta).coerceIn(0, digits.length)
-        if (target == at) return true
-        editCaretInternal = target
-        codeEditCaret = target
-        return true
+    fun beginCodeEditFromTap(
+        partials: List<T9EditPartialWord>,
+        displayPreedit: String,
+        tappedCharCell: Int,
+        tappedBoundary: Int,
+    ) {
+        val cur = editStateInternal
+        if (cur.active) {
+            val updated = T9PinyinEditLogic.tapInEditBubble(cur, tappedCharCell, tappedBoundary)
+            editStateInternal = updated
+            codeEditState = updated
+            applyEditLeftRailOnMain(updated)
+            return
+        }
+        val initial = T9PinyinEditLogic.beginFromDisplay(
+            partials = partials,
+            displayPreedit = displayPreedit,
+            tappedCharCell = tappedCharCell,
+            tappedBoundary = tappedBoundary,
+            rawRimeInput = cachedInput,
+        )
+        if (!initial.active) return
+        editStateInternal = initial
+        codeEditState = initial
+        applyEditLeftRailOnMain(initial)
+        FileLogger.d(
+            TAG,
+            "code edit begin: partials=${initial.partials.size} slots='${initial.slots}' " +
+                "display='${initial.displayPinyin}' caret=${initial.caret} selPartial=${initial.selectedPartialIndex}"
+        )
+        enqueue {
+            rimeEngine.t9PreviewEditedPinyin(initial.rimeQueryInput)
+            refreshEditCandidatesOnBackground()
+        }
     }
 
-    /** 队列内：整串数字重建（一次 set_input，不逐位 replay）。 */
-    private suspend fun pushEditedDigits(digits: String) {
-        if (digits.isEmpty()) {
+    /** 直接丢弃编辑态标志（供 reset/clearAll/选词前同步复位）。 */
+    fun endCodeEdit() {
+        if (!editStateInternal.active && !codeEditState.active) return
+        editStateInternal = T9CodeEditState.INACTIVE
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            codeEditState = T9CodeEditState.INACTIVE
+        } else {
+            mainHandler.post { codeEditState = T9CodeEditState.INACTIVE }
+        }
+    }
+
+    /** 点击编辑条右侧返回图标：退出放大编辑态，同时完整保留当前修改后的编码与候选。 */
+    fun exitCodeEditKeepComposition() {
+        val snap = editStateInternal
+        if (!snap.active) return
+        editStateInternal = T9CodeEditState.INACTIVE
+        codeEditState = T9CodeEditState.INACTIVE
+        enqueue {
+            if (snap.partials.isEmpty() && snap.rimeQueryInput.isEmpty()) {
+                rimeEngine.t9ClearComposition(1)
+            } else {
+                rimeEngine.t9CommitEditedPinyin(
+                    committedPinyins = snap.joinedPartialPinyins(),
+                    editedPinyin = snap.rimeQueryInput,
+                )
+            }
+            refreshOnBackground()
+        }
+    }
+
+    /** 编辑态按下九键数字 `1`（分词）或 `2-9`（全串实时切分）。 */
+    private fun onEditDigitPressed(digit: Char) {
+        if (!editStateInternal.active) return
+        enqueue {
+            val cur = editStateInternal
+            if (!cur.active) return@enqueue
+            val next = T9PinyinEditLogic.pressDigit(cur, digit)
+            if (next == cur) return@enqueue
+            editStateInternal = next
+            rimeEngine.t9PreviewEditedPinyin(next.rimeQueryInput)
+            refreshEditCandidatesOnBackground()
+        }
+    }
+
+    /** 编辑态点击九键左栏候选：将该位置音节锁定为所选拼音并继续保持编辑态。 */
+    private fun onEditLeftOptionSelected(label: String) {
+        if (!editStateInternal.active) return
+        enqueue {
+            val cur = editStateInternal
+            if (!cur.active) return@enqueue
+            val next = T9PinyinEditLogic.selectLeftOption(cur, label)
+            if (next == cur) return@enqueue
+            editStateInternal = next
+            rimeEngine.t9PreviewEditedPinyin(next.rimeQueryInput)
+            refreshEditCandidatesOnBackground()
+        }
+    }
+
+    /** 编辑态后台刷新：用引擎最新首选候选注释重算全串展示分词（如 wen 实时变 zen）并同步左栏。 */
+    private fun refreshEditCandidatesOnBackground() {
+        val data = fetchAll()
+        val topComment = data.result.candidates.firstOrNull()?.comment ?: ""
+        val cur = editStateInternal
+        if (cur.active) {
+            editStateInternal = T9PinyinEditLogic.applyRimeTopComment(cur, topComment)
+        }
+        val (finalResult, injections) = transformInjections(data.result)
+        val composition = finalResult.toComposition()
+        val gen = ++uiGeneration
+        mainHandler.post {
+            val latest = editStateInternal
+            codeEditState = latest
+            if (gen != uiGeneration) return@post
+            onCompositionRefresh?.invoke(composition, injections)
+            if (latest.active) {
+                applyEditLeftRailOnMain(latest)
+            } else {
+                applyCandidates(finalResult, data.panel, data.options)
+            }
+        }
+    }
+
+    /** 编辑态退格：删光标前字母/回退刚按数字段，或将已选词还原为拼音串；删空全部内容则退出编辑态。 */
+    fun onEditBackspace(callback: ((DeleteResult) -> Unit)? = null) {
+        if (!editStateInternal.active) {
+            callback?.let { mainHandler.post { it(DeleteResult.NOT_CONSUMED) } }
+            return
+        }
+        val shouldLaunch = synchronized(deleteCoalesceLock) {
+            if (deleteJobActive) {
+                pendingDeleteCount++
+                false
+            } else {
+                deleteJobActive = true
+                true
+            }
+        }
+        if (!shouldLaunch) return
+        enqueue {
+            try {
+                processEditBackspaceOnce(callback)
+            } finally {
+                while (true) {
+                    val more = synchronized(deleteCoalesceLock) {
+                        if (pendingDeleteCount == 0 || !editStateInternal.active) {
+                            pendingDeleteCount = 0
+                            deleteJobActive = false
+                            false
+                        } else {
+                            pendingDeleteCount--
+                            true
+                        }
+                    }
+                    if (!more) break
+                    processEditBackspaceOnce(callback)
+                }
+            }
+        }
+    }
+
+    private suspend fun processEditBackspaceOnce(callback: ((DeleteResult) -> Unit)?) {
+        val cur = editStateInternal
+        if (!cur.active) {
+            callback?.let { mainHandler.post { it(DeleteResult.DELETED) } }
+            return
+        }
+        val outcome = T9PinyinEditLogic.backspace(cur)
+        editStateInternal = outcome.nextState
+        if (outcome.clearedAll) {
             rimeEngine.t9ClearComposition(1)
         } else {
-            rimeEngine.t9SetDigitSequence(digits)
+            rimeEngine.t9PreviewEditedPinyin(outcome.nextState.rimeQueryInput)
         }
-    }
-
-    /** 把编辑态光标同步到 UI 镜像（Compose 状态只在主线程写）。 */
-    private fun postEditCaret() {
-        mainHandler.post { codeEditCaret = editCaretInternal }
-    }
-
-    /** 编辑态插入一位数字（队列内执行，调用前已在主线程判定进入编辑分支）。 */
-    private suspend fun insertDigitAtEditCaret(digit: String) {
-        val expected = editDigits
-        // 组合已被别的路径结束（空格上屏、切方案、宿主清空等）：退出编辑态，按新输入处理。
-        // 只在「引擎输入已空」时判定，避免本队列内刷新滞后导致误退出。
-        if (expected == null || (expected.isNotEmpty() && toDigitSequence(cachedInput).isEmpty())) {
-            endCodeEdit()
-            rimeEngine.processKey(digit[0].code, 0)
-            rimeEngine.t9FlushRimeInput()
-            refreshOnBackground()
-            return
-        }
-        val pos = editCaretInternal.coerceIn(0, expected.length)
-        val next = expected.substring(0, pos) + digit + expected.substring(pos)
-        editDigits = next
-        editCaretInternal = pos + 1
-        pushEditedDigits(next)
-        refreshOnBackground()
-        postEditCaret()
-        FileLogger.d(TAG, "code edit: insert $digit at $pos -> '$next'")
-    }
-
-    /** 编辑态退格：删光标前一位；删空则退出编辑态并清组合。 */
-    private suspend fun deleteAtEditCaret(callback: (DeleteResult) -> Unit) {
-        val digits = editDigits
-        val pos = editCaretInternal
-        if (digits == null || pos <= 0) {
-            // 已在编码最左端：仍回报 DELETED，阻断「转发去删上屏文字」
-            mainHandler.post { callback(DeleteResult.DELETED) }
-            return
-        }
-        val next = digits.removeRange(pos - 1, pos)
-        if (next.isEmpty()) {
-            endCodeEdit()
-            pushEditedDigits("")
+        val data = fetchAll()
+        val topComment = data.result.candidates.firstOrNull()?.comment ?: ""
+        val refined = if (outcome.clearedAll) {
+            outcome.nextState
         } else {
-            editDigits = next
-            editCaretInternal = pos - 1
-            pushEditedDigits(next)
+            T9PinyinEditLogic.applyRimeTopComment(outcome.nextState, topComment)
         }
-        refreshOnBackground()
-        postEditCaret()
-        FileLogger.d(TAG, "code edit: delete at $pos -> '$next'")
-        mainHandler.post { callback(DeleteResult.DELETED) }
+        editStateInternal = refined
+        val (finalResult, injections) = transformInjections(data.result)
+        val composition = finalResult.toComposition()
+        val gen = ++uiGeneration
+        mainHandler.post {
+            if (outcome.unfoldedPartials.isNotEmpty()) {
+                onEditPartialsUnfolded?.invoke(outcome.unfoldedPartials)
+            }
+            val latest = editStateInternal
+            codeEditState = latest
+            if (gen == uiGeneration) {
+                onCompositionRefresh?.invoke(composition, injections)
+                if (latest.active) {
+                    applyEditLeftRailOnMain(latest)
+                } else {
+                    applyCandidates(finalResult, data.panel, data.options)
+                }
+            }
+            callback?.invoke(DeleteResult.DELETED)
+        }
+    }
+
+    /** 编辑态横向滑动移光标。返回 true = 已消费。 */
+    fun moveCodeEditCaret(delta: Int): Boolean {
+        val cur = editStateInternal
+        if (!cur.active) return false
+        val next = T9PinyinEditLogic.moveCaret(cur, delta)
+        if (next != cur) {
+            editStateInternal = next
+            codeEditState = next
+            applyEditLeftRailOnMain(next)
+        }
+        return true
     }
 
     private fun updateFromRime() {

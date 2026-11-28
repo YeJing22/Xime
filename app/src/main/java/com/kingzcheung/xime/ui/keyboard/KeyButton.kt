@@ -31,6 +31,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.kingzcheung.xime.correction.KeyTapLogger
 import com.kingzcheung.xime.settings.ButtonLayout
+import com.kingzcheung.xime.ui.theme.LocalGlassKeyAlpha
+import com.kingzcheung.xime.ui.theme.glassRim
 import com.kingzcheung.xime.util.CharInfo
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -184,6 +186,41 @@ data class SwipeState(
 
 private val shadowColorCache = HashMap<Color, Color>()
 
+/**
+ * 玻璃态下给键帽填充兜底：把不透明度压到 key.alpha 以下。
+ *
+ * 键帽颜色有多个来源（调色板、主题 accent、每键覆盖），调色板只覆盖了其中一条；
+ * 在这里统一封顶，accent 键（shift / ?123 / 搜索 / 清空）才不会漏掉。
+ * 已经比上限更透的颜色原样返回，不会二次压暗。
+ */
+@androidx.compose.runtime.Composable
+internal fun glassFill(color: Color): Color {
+    val limit = LocalGlassKeyAlpha.current
+    if (limit >= 0.99f) return color
+    return if (color.alpha > limit) color.copy(alpha = limit) else color
+}
+
+/** 玻璃是否启用（任一侧 alpha 被调小过）。投影只在玻璃态下禁用。 */
+internal fun glassKeysEnabled(): Boolean {
+    val cfg = com.kingzcheung.xime.settings.KeysConfigHelper.getKeyboardGlass()
+    return cfg.key.alpha < 100 || cfg.key.alphaDark < 100
+}
+
+/**
+ * 键面是否画投影：玻璃态下一律不画。
+ *
+ * 投影是与键面同尺寸的实心块，压在背后会从半透明键帽里透出来，
+ * 看起来就是键帽发灰、下沿一道脏边——所有键面（含空格、功能键）都要走这里。
+ */
+internal fun keyShadowEnabled(shadowEnabled: Boolean): Boolean = shadowEnabled && !glassKeysEnabled()
+
+/** 按压反馈的键面填充：非玻璃态等价于原来的 `alpha 0.7`，玻璃态下把已封顶的 alpha 再压一档。 */
+@androidx.compose.runtime.Composable
+internal fun glassFillPressed(color: Color, isPressed: Boolean): Color {
+    val fill = glassFill(color)
+    return if (isPressed) fill.copy(alpha = fill.alpha * 0.7f) else fill
+}
+
 /** 按键描边（由上层主题 key_background.border_color 提供）；null = 不描边。 */
 val LocalKeyBorder = staticCompositionLocalOf<BorderStroke?> { null }
 
@@ -283,8 +320,11 @@ fun KeyButton(
     val deferredClickMinPx = with(density) { DEFERRED_CLICK_MIN_DP.toPx() }
     val scope = rememberCoroutineScope()
 
-    val shadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, backgroundColor) {
-        if (shadowEnabled) {
+    // 只有玻璃态才禁用投影：半透明键帽上叠投影会透成一圈脏边。
+    // 不能按「颜色是否半透明」判断——暗色主题的键帽本来就是 0x60FFFFFF。
+    val drawShadow = shadowEnabled && !glassKeysEnabled()
+    val shadowModifier = remember(drawShadow, shadowElevation, shadowShapeRadius, density, backgroundColor) {
+        if (drawShadow) {
             val offsetPx = with(density) { shadowElevation.toPx() }
             val cornerPx = with(density) { shadowShapeRadius.toPx() }
             val color = crispShadowColor(backgroundColor)
@@ -459,10 +499,13 @@ fun KeyButton(
             .then(shadowModifier)
             .clip(keyClipShape)
             .background(
-                if (isPressed) darkenColor(backgroundColor, 0.2f)
-                else if (isHighlighted) backgroundColor.copy(alpha = 0.8f)
-                else backgroundColor
+                glassFill(
+                    if (isPressed) darkenColor(backgroundColor, 0.2f)
+                    else if (isHighlighted) backgroundColor.copy(alpha = 0.8f)
+                    else backgroundColor
+                )
             )
+            .glassRim(keyClipShape)
             .border(LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent), keyClipShape)
             .keySemantics(a11yDescription, a11yState) { currentOnClick() },
         contentAlignment = Alignment.Center
@@ -657,8 +700,11 @@ fun SwipeableKeyButton(
         }
     }
 
-    val shadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, backgroundColor) {
-        if (shadowEnabled) {
+    // 只有玻璃态才禁用投影：半透明键帽上叠投影会透成一圈脏边。
+    // 不能按「颜色是否半透明」判断——暗色主题的键帽本来就是 0x60FFFFFF。
+    val drawShadow = shadowEnabled && !glassKeysEnabled()
+    val shadowModifier = remember(drawShadow, shadowElevation, shadowShapeRadius, density, backgroundColor) {
+        if (drawShadow) {
             val offsetPx = with(density) { shadowElevation.toPx() }
             val cornerPx = with(density) { shadowShapeRadius.toPx() }
             val color = crispShadowColor(backgroundColor)
@@ -941,10 +987,13 @@ fun SwipeableKeyButton(
             .then(shadowModifier)
             .clip(keyClipShape)
             .background(
-                if (isPressed) backgroundColor.copy(alpha = 0.7f)
-                else if (isHighlighted) backgroundColor.copy(alpha = 0.8f)
-                else backgroundColor
+                glassFill(
+                    if (isPressed) backgroundColor.copy(alpha = 0.7f)
+                    else if (isHighlighted) backgroundColor.copy(alpha = 0.8f)
+                    else backgroundColor
+                )
             )
+            .glassRim(keyClipShape)
             .border(LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent), keyClipShape)
             .keySemantics(a11yDescription, a11yState) { currentOnClick() },
         contentAlignment = if (layoutMode == ButtonLayout.COMPACT) Alignment.TopStart else Alignment.Center
@@ -1256,8 +1305,11 @@ fun IconKeyButton(
     val currentOnClick by rememberUpdatedState(onClick)
     val cursorGestureState = LocalCursorGestureState.current
 
-    val shadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, backgroundColor) {
-        if (shadowEnabled) {
+    // 只有玻璃态才禁用投影：半透明键帽上叠投影会透成一圈脏边。
+    // 不能按「颜色是否半透明」判断——暗色主题的键帽本来就是 0x60FFFFFF。
+    val drawShadow = shadowEnabled && !glassKeysEnabled()
+    val shadowModifier = remember(drawShadow, shadowElevation, shadowShapeRadius, density, backgroundColor) {
+        if (drawShadow) {
             val offsetPx = with(density) { shadowElevation.toPx() }
             val cornerPx = with(density) { shadowShapeRadius.toPx() }
             val color = crispShadowColor(backgroundColor)
@@ -1308,10 +1360,13 @@ fun IconKeyButton(
             .then(shadowModifier)
             .clip(keyClipShape)
             .background(
-                if (isPressed) darkenColor(backgroundColor, 0.1f)
-                else if (isHighlighted) darkenColor(backgroundColor, 0.2f)
-                else backgroundColor
+                glassFill(
+                    if (isPressed) darkenColor(backgroundColor, 0.1f)
+                    else if (isHighlighted) darkenColor(backgroundColor, 0.2f)
+                    else backgroundColor
+                )
             )
+            .glassRim(keyClipShape)
             .border(LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent), keyClipShape)
             .keySemantics(a11yDescription, a11yState) { currentOnClick() },
         contentAlignment = Alignment.Center
@@ -1469,8 +1524,11 @@ fun SwipeableIconKeyButton(
         }
     }
 
-    val shadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, backgroundColor) {
-        if (shadowEnabled) {
+    // 只有玻璃态才禁用投影：半透明键帽上叠投影会透成一圈脏边。
+    // 不能按「颜色是否半透明」判断——暗色主题的键帽本来就是 0x60FFFFFF。
+    val drawShadow = shadowEnabled && !glassKeysEnabled()
+    val shadowModifier = remember(drawShadow, shadowElevation, shadowShapeRadius, density, backgroundColor) {
+        if (drawShadow) {
             val offsetPx = with(density) { shadowElevation.toPx() }
             val cornerPx = with(density) { shadowShapeRadius.toPx() }
             val color = crispShadowColor(backgroundColor)
@@ -1801,10 +1859,13 @@ fun SwipeableIconKeyButton(
             .then(shadowModifier)
             .clip(keyClipShape)
             .background(
-                if (isPressed) darkenColor(backgroundColor, 0.2f)
-                else if (isHighlighted) backgroundColor.copy(alpha = 0.8f)
-                else backgroundColor
+                glassFill(
+                    if (isPressed) darkenColor(backgroundColor, 0.2f)
+                    else if (isHighlighted) backgroundColor.copy(alpha = 0.8f)
+                    else backgroundColor
+                )
             )
+            .glassRim(keyClipShape)
             .border(LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent), keyClipShape)
             .keySemantics(a11yDescription, a11yState) { currentOnClick() },
         contentAlignment = Alignment.Center
@@ -1952,8 +2013,11 @@ fun SwipeableKeyButtonLandscape(
         if (shouldClick && !cursorGestureTookOver(cursorGestureState)) currentOnClick()
     }
 
-    val shadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, backgroundColor) {
-        if (shadowEnabled) {
+    // 只有玻璃态才禁用投影：半透明键帽上叠投影会透成一圈脏边。
+    // 不能按「颜色是否半透明」判断——暗色主题的键帽本来就是 0x60FFFFFF。
+    val drawShadow = shadowEnabled && !glassKeysEnabled()
+    val shadowModifier = remember(drawShadow, shadowElevation, shadowShapeRadius, density, backgroundColor) {
+        if (drawShadow) {
             val offsetPx = with(density) { shadowElevation.toPx() }
             val cornerPx = with(density) { shadowShapeRadius.toPx() }
             val color = crispShadowColor(backgroundColor)
@@ -2236,7 +2300,8 @@ fun SwipeableKeyButtonLandscape(
             .padding(LocalKeyVisualPadding.current)
             .then(shadowModifier)
             .clip(keyClipShape)
-            .background(if (isPressed) darkenColor(backgroundColor) else backgroundColor),
+            .background(if (isPressed) darkenColor(backgroundColor) else backgroundColor)
+            .glassRim(keyClipShape),
         contentAlignment = Alignment.TopStart
     ) {
         val contentScale = if (adaptiveContentScale) {
