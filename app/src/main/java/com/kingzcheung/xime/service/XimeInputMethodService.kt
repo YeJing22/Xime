@@ -339,7 +339,14 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     private val hostAreaLayoutListener =
         View.OnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
             val h = bottom - top
-            if (h > 0 && h != hostAreaHeightPxState.value) {
+            if (h <= 0) return@OnLayoutChangeListener
+            // 模糊态窗口高度由内容撑起，inputArea 报的是窗口自身高度，
+            // 不是宿主可用高度；若拿它做预算，快捷发送面板会被重复扣一次，键盘塌到 120dp。
+            val selfSized = com.kingzcheung.xime.ui.keyboard.KeyboardHostFit.isSelfSizedWindowHeight(
+                hostHeightPx = h,
+                requestedWindowHeightPx = window.window?.attributes?.height ?: 0,
+            )
+            if (!selfSized && h != hostAreaHeightPxState.value) {
                 hostAreaHeightPxState.value = h
                 // 承载区比键盘还小（独立 IME 面板）：上次会话留下的浮动键盘无处安放，
                 // 直接退回停靠态，否则用户找不到退出悬浮的入口（入口已隐藏）
@@ -923,12 +930,14 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     private fun initRimeEngine() {
         Log.d(TAG, "initRimeEngine: Starting initialization...")
         
-        // 必须在任何异步操作之前同步加载键盘按键配置，
-        // 否则 KeyboardLayout 组合时 swipeUp/swipeDown 配置可能尚未就绪，
-        // 导致按键上的符号不显示、上滑/下滑手势不触发。
+        // 首次运行必须在组合前装载键盘按键配置，否则 KeyboardLayout 组合时
+        // swipeUp/swipeDown 配置尚未就绪，按键符号/手势不显示。
+        // 正常进程由 Application 预热，这里通常直接命中已装载状态。
         val configStartAt = android.os.SystemClock.elapsedRealtime()
-        runBlocking(Dispatchers.IO) {
-            KeysConfigHelper.loadConfig(this@XimeInputMethodService)
+        if (!KeysConfigHelper.isConfigLoaded()) {
+            runBlocking(Dispatchers.IO) {
+                KeysConfigHelper.ensureConfigLoaded(this@XimeInputMethodService)
+            }
         }
         // 冷启动性能基线：超过 100ms 说明配置解析/资产读取又想主线程要时间了
         val configCost = android.os.SystemClock.elapsedRealtime() - configStartAt
@@ -993,10 +1002,10 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                     if (merged.isSuccess) SettingsPreferences.setPendingDictMerge(this@XimeInputMethodService, false)
                 }
 
+                val savedSchema = SettingsPreferences.getCurrentSchema(this@XimeInputMethodService)
+                val availableSchemas = rimeEngine.getAvailableSchemas()
+                val currentSchema = rimeEngine.getCurrentSchema()
                 withContext(Dispatchers.Main) {
-                    val savedSchema = SettingsPreferences.getCurrentSchema(this@XimeInputMethodService)
-                    val availableSchemas = rimeEngine.getAvailableSchemas()
-                    val currentSchema = rimeEngine.getCurrentSchema()
                     Log.d(TAG, "initRimeEngine: currentSchema=$currentSchema, savedSchema=$savedSchema, availableSchemas=${availableSchemas.joinToString()}")
                     
                     when {
@@ -1013,7 +1022,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                             com.kingzcheung.xime.model.ModelStorage.migrateLegacyForModel(
                                 this@XimeInputMethodService, "ochwpro"
                             )
-                            val modelOk = java.io.File(hwDir, "ochwpro.onnx").exists() &&
+                            val modelOk = java.io.File(hwDir, com.kingzcheung.xime.model.ModelStorage.HANDWRITING_MODEL_FILE).exists() &&
                                 java.io.File(hwDir, "char_index.json").exists()
                             if (modelOk) {
                                 val page = keyboardViewModel.page.value
@@ -1038,28 +1047,37 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                             // 因为 nativeCreateSession 后 schema 的 processor/translator 等
                             // 可能未完全初始化，switchSchema 会触发完整的初始化流程
                             Log.d(TAG, "initRimeEngine: Switching to saved schema: $savedSchema")
-                            schemaController.applyPageSizeSetting(savedSchema)
-                            rimeEngine.switchSchema(savedSchema)
+                            // 大方案 select_schema 会加载词典/表，放到 IO 线程，避免主线程掉帧
+                            withContext(Dispatchers.IO) {
+                                schemaController.applyPageSizeSetting(savedSchema)
+                                rimeEngine.switchSchema(savedSchema)
+                            }
                         }
                         SchemaManager.isSchemaCompiled(this@XimeInputMethodService, savedSchema) -> {
                             Log.d(TAG, "initRimeEngine: Schema compiled but not in get_schema_list, switching anyway")
-                            schemaController.applyPageSizeSetting(savedSchema)
-                            rimeEngine.switchSchema(savedSchema)
+                            withContext(Dispatchers.IO) {
+                                schemaController.applyPageSizeSetting(savedSchema)
+                                rimeEngine.switchSchema(savedSchema)
+                            }
                         }
                         availableSchemas.isNotEmpty() -> {
                             // savedSchema 不可用且未编译，退而求其次用第一个可用方案
                             val fallbackSchema = availableSchemas.first()
                             Log.d(TAG, "initRimeEngine: savedSchema '$savedSchema' not available, falling back to '$fallbackSchema'")
-                            schemaController.applyPageSizeSetting(fallbackSchema)
-                            rimeEngine.switchSchema(fallbackSchema)
-                            SchemeStore.setCurrent(this@XimeInputMethodService, fallbackSchema)
+                            withContext(Dispatchers.IO) {
+                                schemaController.applyPageSizeSetting(fallbackSchema)
+                                rimeEngine.switchSchema(fallbackSchema)
+                                SchemeStore.setCurrent(this@XimeInputMethodService, fallbackSchema)
+                            }
                         }
                     }
                     
                     sessionController.updateSchemaName()
                     // onStartInput 在部署进行中会跳过 schema 切换与选项恢复，
                     // 部署完成后这里补齐 UI 状态，保证键盘可用
-                    sessionController.restorePersistedSchemaOptions()
+                    withContext(Dispatchers.IO) {
+                        sessionController.restorePersistedSchemaOptions()
+                    }
                     updateUI()
                     Log.d(TAG, "initRimeEngine: Rime engine initialized successfully")
                 }
@@ -1852,16 +1870,47 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                 // Overlay 页面（menubar/剪贴板/emoji 等）全屏覆盖键盘内容区：激活期间撑高面板
                 // 不参与计算，否则 Overlay 页面会带上表单/工具面板的额外高度（容器整体被撑高）。
                 val isOverlayPage = page is com.kingzcheung.xime.keyboard.KeyboardPage.Overlay
-                val quickSendFormExtra = if (state.showQuickSendForm && !isOverlayPage) 200 else 0
-                // 需与 ToolPanel 渲染高度一致（toolPanelHeightDp：内容自适应 + 上限），
-                // 否则容器比面板多/少一截，键盘被拉高。
+                // 键盘本体期望高度 / 底部固定占用（先算出来，撑高面板要按"剩下的空间"定高）
+                val requestedKeyboardHeight = (keyboardHeight * floatScale).toInt()
+                val reservedContentDp = state.keyboardBottomPaddingDp + activeBottomDp + floatingDragBarHeight
+                // 宿主可用预算：自撑窗口（模糊态把窗口压到内容高度）时 inputArea 报的是我们
+                // 自己的高度，不能当预算，改用"屏高 - 状态栏"（旋转时 configuration 自动更新）；
+                // 独立 IME 面板下窗口是 MATCH_PARENT，实测值才是真的承载区。
+                val windowHeightIsSelfSet = (window.window?.attributes?.height ?: 0) > 0
+                val hostAvailableDp = if (windowHeightIsSelfSet) {
+                    (screenHeightDp - statusBarHeightDp).coerceAtLeast(0)
+                } else {
+                    with(density) { hostAreaHeightPxState.value.toDp().value.toInt() }
+                }
+                // 键盘永不被面板压缩：两个撑高面板共享「键盘装下之后的剩余空间」，没有下限，
+                // 极端情况下矮到不可用也不从键盘借高度（预算恒 ≥ 键盘期望 → 键盘不被夹取）。
+                val panelBudgetDp = if (hostAvailableDp <= 0) Int.MAX_VALUE
+                else (hostAvailableDp - reservedContentDp - requestedKeyboardHeight).coerceAtLeast(0)
+                val quickSendFormHeightDp = if (state.showQuickSendForm) {
+                    KeyboardHostFit.fitOverlayPanelHeightDp(
+                        preferredDp = KeyboardHostFit.QUICK_SEND_FORM_HEIGHT_DP,
+                        hostHeightDp = hostAvailableDp,
+                        requestedKeyboardDp = requestedKeyboardHeight,
+                        reservedDp = reservedContentDp,
+                    )
+                } else {
+                    KeyboardHostFit.QUICK_SEND_FORM_HEIGHT_DP
+                }
+                val quickSendFormExtra = if (state.showQuickSendForm && !isOverlayPage) quickSendFormHeightDp else 0
+                // 需与 ToolPanel 渲染高度一致（同一份高度传给渲染），否则容器比面板多/少一截。
                 // PASSIVE 纯展示面板走 Overlay 全屏覆盖（键盘窗口内容区），不撑高。
+                val toolPanelHeightStillAllowedDp =
+                    if (panelBudgetDp == Int.MAX_VALUE) Int.MAX_VALUE
+                    else (panelBudgetDp - quickSendFormExtra).coerceAtLeast(0)
                 val toolPanelExtra = if (state.toolPanelVisible &&
                     state.toolPanelDisplay != "PASSIVE" &&
                     !isOverlayPage
                 ) {
-                    com.kingzcheung.xime.ui.keyboard.toolPanelHeightDp(
-                        hasControls = !state.toolPanelUiNodes.isNullOrEmpty(),
+                    minOf(
+                        com.kingzcheung.xime.ui.keyboard.toolPanelHeightDp(
+                            hasControls = !state.toolPanelUiNodes.isNullOrEmpty(),
+                        ),
+                        toolPanelHeightStillAllowedDp,
                     )
                 } else 0
                 val overlayPanelExtra = quickSendFormExtra + toolPanelExtra
@@ -1872,8 +1921,6 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                 // 顶边落到窗口外，只剩最后两行可见。手机/平板承载区 = 整屏，期望高度恒小于
                 // 预算 → 结果与改动前完全一致。
                 // 浮动键盘有自己的卡片几何与拖动语义，调节预览由用户显式指定高度，两者不夹取。
-                val requestedKeyboardHeight = (keyboardHeight * floatScale).toInt()
-                val hostAvailableDp = with(density) { hostAreaHeightPxState.value.toDp().value.toInt() }
                 val hostConstrained = isHostConstrained()
                 val effectiveKeyboardHeight = if (state.isFloatingMode || state.showKeyboardResize) {
                     requestedKeyboardHeight
@@ -1881,7 +1928,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                     KeyboardHostFit.fitContentHeightDp(
                         requestedDp = requestedKeyboardHeight,
                         hostHeightDp = hostAvailableDp,
-                        reservedDp = state.keyboardBottomPaddingDp + activeBottomDp + floatingDragBarHeight,
+                        reservedDp = reservedContentDp,
                         extraPanelDp = overlayPanelExtra,
                     )
                 }
@@ -2108,6 +2155,8 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                                 voiceSpectrumState = this@XimeInputMethodService.voiceSpectrumState,
                                 callbacks = callbacks,
                                 inlineSuggestions = inlineSuggestionManager?.suggestions.orEmpty(),
+                                quickSendFormHeightDp = quickSendFormHeightDp,
+                                toolPanelMaxHeightDp = toolPanelHeightStillAllowedDp,
                                 // 非按键交互（符号/表情面板、菜单栏、候选栏按钮）的振动，
                                 // 语义与按键按下反馈完全一致（模式/时长/振幅走同一配置）
                                 onHapticFeedback = { feedbackManager.hapticFeedback(hapticView) },
@@ -2249,7 +2298,14 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                         area.addOnLayoutChangeListener(hostAreaLayoutListener)
                         hostAreaView = area
                     }
-                    if (area.height > 0) hostAreaHeightPxState.value = area.height
+                    if (area.height > 0 &&
+                        !com.kingzcheung.xime.ui.keyboard.KeyboardHostFit.isSelfSizedWindowHeight(
+                            hostHeightPx = area.height,
+                            requestedWindowHeightPx = window.window?.attributes?.height ?: 0,
+                        )
+                    ) {
+                        hostAreaHeightPxState.value = area.height
+                    }
                 }
             // 容器在 inputArea 内底部对齐（gravity BOTTOM）：
             // 容器物理高度 = Compose 内容总高，小于全屏窗口时若默认 top-left
@@ -2607,7 +2663,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                         debugLog("onStartInput: saved schema is handwriting, checking model files")
                         val hwDir = com.kingzcheung.xime.model.ModelStorage.getModelDir(this, "ochwpro")
                         com.kingzcheung.xime.model.ModelStorage.migrateLegacyForModel(this, "ochwpro")
-                        val modelFile = java.io.File(hwDir, "ochwpro.onnx")
+                        val modelFile = java.io.File(hwDir, com.kingzcheung.xime.model.ModelStorage.HANDWRITING_MODEL_FILE)
                         val charIndexFile = java.io.File(hwDir, "char_index.json")
                         if (!modelFile.exists() || !charIndexFile.exists()) {
                             FileLogger.w(TAG, "Handwriting model not found, falling back to first available schema")
@@ -3305,7 +3361,6 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         voiceRecognitionHandler.release()
         com.kingzcheung.xime.handwriting.HandwritingEngine.release()
         ExtensionManager.release()
-        com.kingzcheung.xime.association.NativeOnnxEngine.releaseSharedEnv()
         serviceScope.cancel()
         keyProcessingDispatcher.close()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)

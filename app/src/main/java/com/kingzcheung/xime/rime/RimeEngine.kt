@@ -919,6 +919,13 @@ class RimeEngine {
     private external fun nativeT9GetAndConsumeUndoneRightCommitCount(): Int
     private external fun nativeT9GetRemainingDigits(): String?
     private external fun nativeT9GetFirstSyllableOptions(digits: String, maxResults: Int): String?
+    private external fun nativeT9SetCorrectionEnabled(enabled: Boolean)
+    private external fun nativeT9RecordTap(digit: Int, offX: Float, offY: Float, hasOffset: Boolean)
+    private external fun nativeT9ClearTaps()
+    private external fun nativeT9SetCorrectionChannelParams(sigmaX: Float, sigmaY: Float)
+    private external fun nativeT9SyncPersonalTypos(serialized: String)
+    private external fun nativeT9SyncCommitHistory(latestText: String)
+    private external fun nativeT9SetContextPredictions(newlineSeparated: String)
 
     /**
      * 直接选择拼音：传入拼音和对应数字长度，t9_processor 替换 buffer。
@@ -1030,5 +1037,41 @@ class RimeEngine {
         tryLocked(Unit) {
             nativeT9FlushRimeInput()
         }
+    }
+
+    fun t9SetCorrectionEnabled(enabled: Boolean) {
+        runCatching { nativeT9SetCorrectionEnabled(enabled) }
+    }
+
+    fun t9RecordTap(digit: Char, offX: Float, offY: Float, hasOffset: Boolean) {
+        if (!isInitialized) return
+        tryLocked(Unit) {
+            nativeT9RecordTap(digit.code, offX, offY, hasOffset)
+        }
+    }
+
+    fun t9ClearTaps() {
+        runCatching { nativeT9ClearTaps() }
+    }
+
+    fun t9SetCorrectionChannelParams(sigmaX: Float, sigmaY: Float) {
+        runCatching { nativeT9SetCorrectionChannelParams(sigmaX, sigmaY) }
+    }
+
+    fun t9SyncPersonalTypos(serialized: String) {
+        runCatching { nativeT9SyncPersonalTypos(serialized) }
+    }
+
+    /** 将最新已上屏上文同步到 Rime Session 的 commit_history（唤醒万象 .gram 等语法模型的跨句上下文重排）。 */
+    fun t9SyncCommitHistory(latestText: String) {
+        if (!isInitialized) return
+        tryLocked(Unit) {
+            nativeT9SyncCommitHistory(latestText)
+        }
+    }
+
+    /** 同步端侧 ONNX/N-gram 预测出的续写词列表供 T9Filter 做同长无冲突提权（空串=清空）。 */
+    fun t9SetContextPredictions(newlineSeparated: String) {
+        runCatching { nativeT9SetContextPredictions(newlineSeparated) }
     }
 }

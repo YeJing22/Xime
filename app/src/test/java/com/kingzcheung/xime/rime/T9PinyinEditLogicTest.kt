@@ -52,7 +52,7 @@ class T9PinyinEditLogicTest {
     }
 
     @Test
-    fun `left rail shows wen zen ye ze at wen and tapping zen locks only that syllable`() {
+    fun `left rail shows wen zen ye ze at wen and tapping zen auto-advances to next syllable`() {
         var state = T9PinyinEditLogic.beginFromDisplay(
             partials = emptyList(),
             displayPreedit = "wen le me",
@@ -64,12 +64,28 @@ class T9PinyinEditLogicTest {
         val top4 = state.leftOptions.take(4).map { it.label }
         assertEquals(listOf("wen", "zen", "ye", "ze"), top4)
 
-        // 点击左栏 "zen"：锁定首音节为 "zen"，其余 "5363" 仍保持活数字发给引擎 "zen'5363"
+        // 点击左栏 "zen"：锁定首音节为 "zen"，光标自动跳到第二个音节 "le" 前，左栏立即可继续选第二个音节
         state = T9PinyinEditLogic.selectLeftOption(state, "zen")
         assertEquals("zen'5363", state.rimeQueryInput)
         state = T9PinyinEditLogic.applyRimeTopComment(state, "zen le me")
         assertEquals("zen'le'me", state.displayPinyin)
-        assertEquals("zen", state.selectedLeftLabel)
+        assertEquals(4, state.displayCaretIndex) // "zen'|le'me"
+        val nextLeft = state.leftOptions.map { it.label }
+        assertTrue(nextLeft.contains("le"))
+        assertTrue(nextLeft.contains("ke"))
+
+        // 无需手滑光标，直接继续左选第二个音节 "ke" → 自动跳到第三个音节 "me"
+        state = T9PinyinEditLogic.selectLeftOption(state, "ke")
+        assertEquals("zen'ke'63", state.rimeQueryInput)
+        state = T9PinyinEditLogic.applyRimeTopComment(state, "zen ke me")
+        assertEquals("zen'ke'me", state.displayPinyin)
+        assertEquals(7, state.displayCaretIndex) // "zen'ke'|me"
+        assertTrue(state.leftOptions.map { it.label }.contains("me"))
+
+        // 左选最后一个音节 "ne"：后方无更多音节，高亮停留在 "ne"
+        state = T9PinyinEditLogic.selectLeftOption(state, "ne")
+        assertEquals("zen'ke'ne", state.rimeQueryInput)
+        assertEquals("ne", state.selectedLeftLabel)
     }
 
     @Test

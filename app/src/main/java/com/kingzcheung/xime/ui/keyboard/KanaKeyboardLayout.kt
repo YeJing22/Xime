@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kingzcheung.xime.R
+import com.kingzcheung.xime.ui.theme.glassRim
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.TextUnit
 import kotlin.math.abs
@@ -283,8 +284,9 @@ private fun KanaFlickKey(
     var pressed by remember { mutableStateOf(false) }
     var direction by remember { mutableStateOf(KanaDirection.TAP) }
 
-    val shadowModifier = remember(shadowEnabled, background, shadowElevation, shadowShapeRadius, density) {
-        if (!shadowEnabled) Modifier else Modifier.drawBehind {
+    val drawShadow = keyShadowEnabled(shadowEnabled)
+    val shadowModifier = remember(drawShadow, background, shadowElevation, shadowShapeRadius, density) {
+        if (!drawShadow) Modifier else Modifier.drawBehind {
             drawRoundRect(
                 color = crispShadowColor(background),
                 topLeft = Offset(0f, shadowElevation.toPx()),
@@ -334,7 +336,8 @@ private fun KanaFlickKey(
             }
             .then(shadowModifier)
             .clip(shape)
-            .background(if (pressed) background.copy(alpha = 0.72f) else background)
+            .background(glassFillPressed(background, pressed))
+            .glassRim(shape)
             // 主题描边（key_background.border_color）：KeyButton / SwipeableIconKeyButton
             // 内部已自带这一层，自绘的假名键与小字键必须手动对齐，否则描边只出现在功能键上。
             .border(LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent), shape),
@@ -412,8 +415,9 @@ private fun KanaModifierKey(
     var pressed by remember { mutableStateOf(false) }
     var direction by remember { mutableStateOf(KanaDirection.TAP) }
 
-    val shadowModifier = remember(shadowEnabled, background, shadowElevation, shadowShapeRadius, density) {
-        if (!shadowEnabled) Modifier else Modifier.drawBehind {
+    val drawShadow = keyShadowEnabled(shadowEnabled)
+    val shadowModifier = remember(drawShadow, background, shadowElevation, shadowShapeRadius, density) {
+        if (!drawShadow) Modifier else Modifier.drawBehind {
             drawRoundRect(
                 color = crispShadowColor(background),
                 topLeft = Offset(0f, shadowElevation.toPx()),
@@ -467,7 +471,8 @@ private fun KanaModifierKey(
             }
             .then(shadowModifier)
             .clip(shape)
-            .background(if (pressed) background.copy(alpha = 0.72f) else background)
+            .background(glassFillPressed(background, pressed))
+            .glassRim(shape)
             // 主题描边（key_background.border_color）：KeyButton / SwipeableIconKeyButton
             // 内部已自带这一层，自绘的假名键与小字键必须手动对齐，否则描边只出现在功能键上。
             .border(LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent), shape),

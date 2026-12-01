@@ -113,3 +113,37 @@ TEST(T9FilterPromoteTest, MaxLiftWithZeroInsertionPoint) {
     auto order = T9BuildSingleCharPromotionOrder(Marks(".....SSS"), 0, 1);
     EXPECT_EQ(order, (std::vector<size_t>{5, 0, 1, 2, 3, 4, 6, 7}));
 }
+
+// ── 上文预测词同长无冲突提权（T9BuildContextPredictionOrder）──
+
+TEST(T9FilterPromoteTest, ContextPredictionPromotesSameLengthHitByRank) {
+    std::vector<std::string> texts = {"痴呆", "迟到", "吃饭", "持单"};
+    std::vector<size_t> ends = {6, 6, 6, 6};
+    std::vector<bool> corr = {false, false, false, false};
+    std::vector<std::string> preds = {"睡觉", "吃饭", "迟到"};
+
+    auto order = T9BuildContextPredictionOrder(texts, ends, corr, preds);
+    // "吃饭"(pred rank 1) 排第一，"迟到"(pred rank 2) 排第二，其余保持原序
+    EXPECT_EQ(order, (std::vector<size_t>{2, 1, 0, 3}));
+}
+
+TEST(T9FilterPromoteTest, ContextPredictionNeverLetsShortWordTruncateLongPhrase) {
+    // 首选是 4 字整词 "吃饭了吗"(end=10)，预测词虽含短词 "吃饭"(end=6)，不得截断长词！
+    std::vector<std::string> texts = {"吃饭了吗", "吃饭", "吃"};
+    std::vector<size_t> ends = {10, 6, 2};
+    std::vector<bool> corr = {false, false, false};
+    std::vector<std::string> preds = {"吃饭", "吃"};
+
+    auto order = T9BuildContextPredictionOrder(texts, ends, corr, preds);
+    EXPECT_EQ(order, Identity(3));
+}
+
+TEST(T9FilterPromoteTest, ContextPredictionSkipsCorrectionCandidates) {
+    std::vector<std::string> texts = {"吃饭", "迟到", "痴呆"};
+    std::vector<size_t> ends = {6, 6, 6};
+    std::vector<bool> corr = {true, false, false};  // 第 0 项是纠错词
+    std::vector<std::string> preds = {"吃饭"};
+
+    auto order = T9BuildContextPredictionOrder(texts, ends, corr, preds);
+    EXPECT_EQ(order, Identity(3));
+}

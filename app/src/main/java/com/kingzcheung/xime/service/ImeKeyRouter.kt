@@ -1597,11 +1597,13 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
 
         val selectedCandidate = resolved.text
         val isT9 = isT9Schema(service.uiState.value.currentSchemaId)
-        val rawCandidatePinyin = if (isT9) {
+        val rawCandidateComment = if (isT9) {
             resolved.comment.takeIf { it.isNotEmpty() }
         } else {
             null
         }
+        val wasT9Correction = rawCandidateComment?.startsWith('\u001F') == true
+        val rawCandidatePinyin = rawCandidateComment?.removePrefix("\u001F")?.takeIf { it.isNotEmpty() }
         // 无 comment 候选兜底（如超 spelling_hints 的 4 字整句或无注释末字）：
         // 从 snapshotState.preeditText 剥离已选 partial 前缀，仅当剩余音节数与候选字数
         // 严格一致时采用，避免将未消费的后续音节误算为当前候选拼音。
@@ -1724,6 +1726,14 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
                 }
             }
             val partialCountForLog = service.t9PartialSegments.size
+            if (isT9) {
+                com.kingzcheung.xime.correction.T9CorrectionPriors.onT9FullCommit(
+                    committedInput = snapshotState.inputText,
+                    committedText = fullCommitText,
+                    committedPinyin = fullCommitPinyin,
+                    wasCorrectionCandidate = wasT9Correction,
+                )
+            }
             withContext(Dispatchers.Main) {
                 service.commitText(fullCommitText)
                 service.t9PartialSegments.clear()

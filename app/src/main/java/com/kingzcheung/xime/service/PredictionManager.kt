@@ -6,6 +6,7 @@ import com.kingzcheung.xime.association.AssociationManager
 import com.kingzcheung.xime.association.AssociationService
 import com.kingzcheung.xime.BuildConfig
 import com.kingzcheung.xime.plugin.ExtensionManager
+import com.kingzcheung.xime.rime.RimeEngine
 import com.kingzcheung.xime.settings.SettingsPreferences
 import com.kingzcheung.xime.util.FileLogger
 import kotlinx.coroutines.CoroutineScope
@@ -65,15 +66,30 @@ class PredictionManager(
     
     fun appendCommittedText(text: String) {
         _lastCommittedText = (_lastCommittedText + text).takeLast(MAX_CONTEXT_LENGTH)
+        // 上文已变更：立即作废上一轮预测词，避免旧预测污染新输入
+        RimeEngine.getInstance().t9SetContextPredictions("")
+        val historySnap = if (isValidPredictionContext(_lastCommittedText)) _lastCommittedText else ""
+        serviceScope.launch(Dispatchers.Default) {
+            RimeEngine.getInstance().t9SyncCommitHistory(historySnap)
+        }
     }
     
     fun clearCommittedText() {
         _lastCommittedText = ""
+        RimeEngine.getInstance().t9SetContextPredictions("")
+        serviceScope.launch(Dispatchers.Default) {
+            RimeEngine.getInstance().t9SyncCommitHistory("")
+        }
     }
     
     fun deleteLastChar() {
         if (_lastCommittedText.isNotEmpty()) {
             _lastCommittedText = _lastCommittedText.dropLast(1)
+            RimeEngine.getInstance().t9SetContextPredictions("")
+            val historySnap = if (isValidPredictionContext(_lastCommittedText)) _lastCommittedText else ""
+            serviceScope.launch(Dispatchers.Default) {
+                RimeEngine.getInstance().t9SyncCommitHistory(historySnap)
+            }
         }
     }
     
@@ -156,7 +172,9 @@ class PredictionManager(
                 withContext(Dispatchers.Main) {
                     // 代际过期说明上下文已被退格/清空修改，丢弃过期结果避免候选栏闪动
                     if (epoch == requestEpoch) {
-                        onPredictionResult(candidates.map { it.text })
+                        val words = candidates.map { it.text }
+                        RimeEngine.getInstance().t9SetContextPredictions(words.joinToString("\n"))
+                        onPredictionResult(words)
                     }
                 }
             } catch (e: Exception) {

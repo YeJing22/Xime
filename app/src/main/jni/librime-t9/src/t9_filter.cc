@@ -1,7 +1,10 @@
 #include "t9_filter.h"
 
+#include <algorithm>
 #include <cctype>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 #include "t9_digit_userdict.h"
@@ -16,6 +19,7 @@
 #include <rime/common.h>
 #include <rime/gear/translator_commons.h>  // Phrase（Phrase 码缓存）
 #include "t9_digit_userdict.h"  // 去重集合（T9 用户词文本）
+#include "t9_correction_translator.h"  // kT9CorrectionCandidateType
 #include "t9_processor.h"  // T9ProcessorRequire / CachePhraseCode（Phrase 码缓存）
 #endif
 
@@ -303,6 +307,91 @@ std::vector<size_t> T9BuildSingleCharPromotionOrder(
     return order;
 }
 
+namespace {
+std::mutex g_ctx_pred_mutex;
+std::vector<std::string> g_ctx_predictions;
+}  // namespace
+
+void T9SetContextPredictions(const std::string& newline_separated) {
+    std::vector<std::string> parsed;
+    if (!newline_separated.empty()) {
+        std::istringstream iss(newline_separated);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) parsed.push_back(std::move(line));
+            if (parsed.size() >= 24) break;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_ctx_pred_mutex);
+    g_ctx_predictions = std::move(parsed);
+}
+
+std::vector<std::string> T9GetContextPredictions() {
+    std::lock_guard<std::mutex> lock(g_ctx_pred_mutex);
+    return g_ctx_predictions;
+}
+
+std::vector<size_t> T9BuildContextPredictionOrder(
+    const std::vector<std::string>& candidate_texts,
+    const std::vector<size_t>& candidate_ends,
+    const std::vector<bool>& is_correction,
+    const std::vector<std::string>& predicted_words) {
+    const size_t n = candidate_texts.size();
+    std::vector<size_t> identity(n);
+    for (size_t i = 0; i < n; ++i) identity[i] = i;
+    if (n <= 1 || predicted_words.empty() ||
+        candidate_ends.size() != n || is_correction.size() != n) {
+        return identity;
+    }
+
+    // 基准匹配长度：取第一个非纠错候选的 end（防止纠错词排首位时误拉高或拉低基准）
+    size_t required_end = candidate_ends[0];
+    for (size_t i = 0; i < n; ++i) {
+        if (!is_correction[i]) {
+            required_end = candidate_ends[i];
+            break;
+        }
+    }
+
+    std::unordered_map<std::string, size_t> rank_map;
+    rank_map.reserve(predicted_words.size());
+    for (size_t r = 0; r < predicted_words.size(); ++r) {
+        rank_map.emplace(predicted_words[r], r);
+    }
+
+    struct Matched {
+        size_t cand_idx;
+        size_t pred_rank;
+    };
+    std::vector<Matched> hits;
+    std::vector<bool> promoted(n, false);
+    for (size_t i = 0; i < n; ++i) {
+        if (is_correction[i]) continue;
+        // 铁律：不拿短词去截断已匹配更长输入的首选长词
+        if (candidate_ends[i] < required_end) continue;
+        auto it = rank_map.find(candidate_texts[i]);
+        if (it != rank_map.end()) {
+            hits.push_back(Matched{i, it->second});
+            promoted[i] = true;
+        }
+    }
+    if (hits.empty()) return identity;
+
+    std::sort(hits.begin(), hits.end(), [](const Matched& a, const Matched& b) {
+        if (a.pred_rank != b.pred_rank) return a.pred_rank < b.pred_rank;
+        return a.cand_idx < b.cand_idx;
+    });
+
+    std::vector<size_t> order;
+    order.reserve(n);
+    for (const auto& h : hits) order.push_back(h.cand_idx);
+    for (size_t i = 0; i < n; ++i) {
+        if (!promoted[i]) order.push_back(i);
+    }
+    return order;
+}
+
 // ════════════════════════════════════════════════════════════════
 // T9Filter / T9Translation（RIME 依赖）
 // ════════════════════════════════════════════════════════════════
@@ -401,6 +490,10 @@ void T9Translation::ConvertCurrent() {
             proc->CachePhraseCode(genuine->text(), genuine->comment(), phrase->code());
         }
     }
+    if (genuine->type() == kT9CorrectionCandidateType) {
+        // 纠错候选的 preedit 已是修正后的真实拼音，直接透传，不得按错误数字串覆写
+        return;
+    }
     if (!convert_preedit_) return;  // 透传：仅缓存，不改 preedit
     std::string converted = T9ConvertCandidatePreedit(genuine->preedit(),
                                                        genuine->comment(),
@@ -412,12 +505,53 @@ void T9Translation::ConvertCurrent() {
     }
 }
 
+static const size_t kContextScanCap = 16;
+
+bool T9Translation::AdvanceFromUnderlying() {
+    while (!translation_->exhausted()) {
+        cand_ = translation_->Peek();
+        ConvertCurrent();
+        if (AcceptsCurrent()) return true;
+        if (!translation_->Next()) break;
+    }
+    cand_ = nullptr;
+    return false;
+}
+
+void T9Translation::MaterializeContextHead(const std::vector<std::string>& predictions) {
+    std::vector<std::string> texts;
+    std::vector<size_t> ends;
+    std::vector<bool> corr;
+    texts.reserve(kContextScanCap);
+    ends.reserve(kContextScanCap);
+    corr.reserve(kContextScanCap);
+    head_items_.reserve(kContextScanCap);
+
+    while (head_items_.size() < kContextScanCap && !translation_->exhausted()) {
+        if (!AdvanceFromUnderlying()) break;
+        auto genuine = Candidate::GetGenuineCandidate(cand_);
+        head_items_.push_back(cand_);
+        texts.push_back(genuine ? genuine->text() : cand_->text());
+        ends.push_back(genuine ? genuine->end() : cand_->end());
+        corr.push_back(genuine && genuine->type() == kT9CorrectionCandidateType);
+        if (!translation_->Next()) break;
+    }
+    if (head_items_.empty()) {
+        set_exhausted(true);
+        return;
+    }
+    head_order_ = T9BuildContextPredictionOrder(texts, ends, corr, predictions);
+    head_pos_ = 0;
+    cand_ = head_items_[head_order_[0]];
+}
+
 T9Translation::T9Translation(an<Translation> translation,
                                char auto_delim,
                                char manual_delim,
                                bool convert_preedit,
                                int single_char_promote_after,
-                               int single_char_promote_max)
+                               int single_char_promote_max,
+                               std::vector<std::string> context_predictions)
     : translation_(translation),
       auto_delim_(auto_delim),
       manual_delim_(manual_delim),
@@ -427,13 +561,59 @@ T9Translation::T9Translation(an<Translation> translation,
                        ? static_cast<size_t>(single_char_promote_max)
                        : 0) {
     if (promote_after_ > 0) phase_ = Phase::kHeadStream;
-    // 定位到第一个候选（构造时 translation 已定位在第一个候选）。
-    Advance();
+    if (!context_predictions.empty()) {
+        MaterializeContextHead(context_predictions);
+    } else {
+        Advance();
+    }
     if (phase_ == Phase::kHeadStream && !exhausted()) head_served_ = 1;
 }
 
 bool T9Translation::Next() {
     if (exhausted()) return false;
+    // 若启用了上文预测头部缓冲，先按重排顺序消费 head_items_（同时计入 head_served_，与单字提权无缝衔接）
+    if (head_pos_ + 1 < head_order_.size()) {
+        if (phase_ == Phase::kHeadStream &&
+            head_served_ >= static_cast<size_t>(promote_after_)) {
+            // 到达单字提权插入点：将 head_items_ 剩余项连同底层后续项一起送入后缀窗口物化
+            MaterializeSuffixForPromotion();
+            if (plan_order_.empty()) {
+                set_exhausted(true);
+                return false;
+            }
+            head_pos_ = head_order_.size();
+            phase_ = Phase::kPlan;
+            plan_pos_ = 0;
+            cand_ = plan_items_[plan_order_[0]];
+            return true;
+        }
+        ++head_pos_;
+        cand_ = head_items_[head_order_[head_pos_]];
+        if (phase_ == Phase::kHeadStream) ++head_served_;
+        return true;
+    }
+    const bool just_finished_head_buf = !head_order_.empty() && head_pos_ + 1 == head_order_.size();
+    if (just_finished_head_buf) {
+        head_order_.clear();
+        head_items_.clear();
+        head_pos_ = 0;
+        // MaterializeContextHead 结束时游标已经停在下一个未消费的底层元素（或 exhausted）
+        if (phase_ == Phase::kHeadStream &&
+            head_served_ >= static_cast<size_t>(promote_after_)) {
+            MaterializeSuffixForPromotion();
+            if (plan_order_.empty()) {
+                set_exhausted(true);
+                return false;
+            }
+            phase_ = Phase::kPlan;
+            plan_pos_ = 0;
+            cand_ = plan_items_[plan_order_[0]];
+            return true;
+        }
+        Advance();
+        if (phase_ == Phase::kHeadStream && !exhausted()) ++head_served_;
+        return !exhausted();
+    }
     if (phase_ == Phase::kHeadStream) {
         // 头部流式：前 promote_after_ 个候选零额外开销（与关闭提权时逐字节同路径）。
         if (head_served_ < static_cast<size_t>(promote_after_)) {
@@ -506,6 +686,16 @@ void T9Translation::MaterializeSuffixForPromotion() {
     is_single.reserve(kPromoteScanCap);
     plan_items_.reserve(kPromoteScanCap);
     size_t scanned = 0;
+    // 先吸纳 head_items_ 中尚未输出的候选，避免被丢弃
+    for (size_t hp = head_pos_ + 1; hp < head_order_.size() && scanned < kPromoteScanCap; ++hp) {
+        const auto& hc = head_items_[head_order_[hp]];
+        plan_items_.push_back(hc);
+        is_single.push_back(IsPromotableSingle(hc));
+        ++scanned;
+    }
+    head_order_.clear();
+    head_items_.clear();
+    head_pos_ = 0;
     while (scanned < kPromoteScanCap && !translation_->exhausted()) {
         cand_ = translation_->Peek();
         ConvertCurrent();
@@ -541,8 +731,10 @@ static bool IsSingleHanCharacter(const std::string& text) {
 bool T9Translation::IsPromotableSingle(const an<Candidate>& cand) const {
     auto genuine = Candidate::GetGenuineCandidate(cand);
     if (!genuine || genuine->start() != 0) return false;
-    // completion = 词末联想（简拼补全出长词），不是首音节全拼单字。
-    if (genuine->type() == "completion") return false;
+    // completion = 词末联想（简拼补全出长词），不是首音节全拼单字；
+    // 纠错候选不参与单字提权，保持其分级占位顺序。
+    if (genuine->type() == "completion" ||
+        genuine->type() == kT9CorrectionCandidateType) return false;
     // 整句（Sentence）/日期/标点候选非 Phrase，不在提权范围。
     auto phrase = As<Phrase>(genuine);
     if (!phrase) return false;
@@ -617,7 +809,8 @@ an<Translation> T9Filter::Apply(an<Translation> translation,
     // 锁定或收敛，候选列表本来就以目标词优先——继续提权反而把用户想要的
     // 多音节词挤出首页（实测 SegmentedInputRecallsWord 53 例回归）。
     int promote_after = 0;
-    if (single_char_promote_after_ > 0 && engine_ && engine_->context()) {
+    std::vector<std::string> ctx_preds;
+    if (engine_ && engine_->context()) {
         const std::string& input = engine_->context()->input();
         bool all_digits = !input.empty();
         for (char c : input) {
@@ -626,13 +819,16 @@ an<Translation> T9Filter::Apply(an<Translation> translation,
                 break;
             }
         }
-        if (all_digits) promote_after = single_char_promote_after_;
+        if (all_digits) {
+            if (single_char_promote_after_ > 0) {
+                promote_after = single_char_promote_after_;
+            }
+            ctx_preds = T9GetContextPredictions();
+        }
     }
-    // 去重由 filter 链末尾的 uniquifier 兜底，t9_filter 做 preedit 转换 +
-    // （开启时）首音节单字提权。
     return New<T9Translation>(translation, auto_delimiter_, manual_delimiter_,
                               convert_preedit_, promote_after,
-                              single_char_promote_max_);
+                              single_char_promote_max_, std::move(ctx_preds));
 }
 
 #endif  // T9_ALGO_ONLY_BUILD

@@ -567,8 +567,9 @@ private fun CandidatePageItem(
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
 ) {
-    val displayComment = entry.comment.replace("~", "")
-    val annotated = remember(entry.text, displayComment, textColor) {
+    val isCorrection = entry.comment.startsWith('\u001F')
+    val displayComment = (if (isCorrection) entry.comment.substring(1) else entry.comment).replace("~", "")
+    val annotated = remember(entry.text, displayComment, isCorrection, textColor) {
         buildAnnotatedString {
             withStyle(
                 SpanStyle(
@@ -578,6 +579,16 @@ private fun CandidatePageItem(
                 )
             ) {
                 append(entry.text)
+            }
+            if (isCorrection) {
+                withStyle(
+                    SpanStyle(
+                        color = Color(0xFFE53935),
+                        fontSize = 10.sp,
+                    )
+                ) {
+                    append("○")
+                }
             }
             if (displayComment.isNotEmpty()) {
                 withStyle(

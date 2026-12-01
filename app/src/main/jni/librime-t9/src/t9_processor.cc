@@ -24,6 +24,7 @@
 #include "t9_right_commit_utils.h"  // ParseSyllables
 #include "t9_pinyin_map.h"           // NormalizePinyinComment（声调归一化，统一入口）
 #include "t9_digit_userdict.h"      // 数字序列用户词召回（方案 A）
+#include "t9_correction_translator.h"  // T9CorrectionState / kT9CorrectionCandidateType
 
 namespace rime {
 
@@ -338,11 +339,18 @@ ProcessResult T9Processor::HandleBackspace() {
     // 分词键删除（作为位置元素，位置从后往前，设计文档 §5/§7）。
     // 旧 P0（末尾分隔符清除）移除：段模型位置删除天然覆盖（"5'" 删 '，
     // "5'4" 删 '4' 保留 '，位置逻辑决定）。
+    const size_t prev_digit_len = input_buffer_.digit_sequence.size();
     bool handled = undo_model_.Backspace();
     if (handled) {
         // 撤销 commit 操作计数累加，供 Kotlin 同步 t9PartialCommitTexts
         undone_right_commit_count_ += undo_model_.ConsumeUndoneCommitCount();
         input_buffer_ = undo_model_.ToBuffer();
+        const size_t new_digit_len = input_buffer_.digit_sequence.size();
+        if (new_digit_len == 0) {
+            T9CorrectionState::Instance().ClearTaps();
+        } else if (new_digit_len < prev_digit_len) {
+            T9CorrectionState::Instance().PopTap();
+        }
         DeriveStateMachineFromUndoModel();
         // 分隔符删空后解锁左侧面板（分词键锁定状态）
         if (input_buffer_.separator_positions.empty()) {
@@ -534,9 +542,10 @@ bool T9Processor::SelectCandidate(const std::string& candidate_pinyin,
     // 识别候选是否为 T9 用户词：其 input_digits 与当前 unassigned 完全一致，
     // 右选应全量消费（避免音节对齐不匹配导致 partial commit）。
     bool is_t9_user = false;
+    bool is_correction = false;
     int rime_consumed =
         QueryRimeConsumedDigits(candidate_pinyin, candidate_text, &captured_code, &captured_text,
-                                &is_t9_user);
+                                &is_t9_user, &is_correction);
     // 左选场景时 RIME input 含左选拼音前缀，需加 consumed_count 得到总消费位数。
     if (rime_consumed >= 0 && !input_buffer_.selections.empty()) {
         rime_consumed += input_buffer_.consumed_count;
@@ -576,10 +585,12 @@ bool T9Processor::SelectCandidate(const std::string& candidate_pinyin,
           is_first_select ? 1 : 0);
 
     bool full_commit = right_commit_handler_.HandleRightCommit(
-        ctx, candidate_pinyin, candidate_text_length, rime_consumed, is_t9_user);
+        ctx, candidate_pinyin, candidate_text_length, rime_consumed,
+        is_t9_user || is_correction);
 
     // 必须先把 handler 消费结果回写 input_buffer_（consumed/unassigned 更新）。
     ApplyHandlerContext(ctx);
+    last_commit_was_correction_ = is_correction;
 
     // 记录召回索引，供 MemorizeEntry 写入用户词典。
     // partial commit 时如果 left_select_key 比已保存的短，保留之前的值不覆盖。
@@ -959,6 +970,8 @@ bool T9Processor::MemorizeEntry(const std::string& text,
     T9LOG(">> MemorizeEntry: text='%s' pinyin='%s'", text.c_str(), pinyin.c_str());
 
     const std::string& digits = last_commit_digit_sequence_;
+    const bool was_correction = last_commit_was_correction_;
+    last_commit_was_correction_ = false;
     std::string full_code_str = T9DigitUserDictCore::PinyinToFullCode(pinyin);
 
     // 先取捕获（必须在 reset/Clear 之前）：真实 Code 含声调真相，优先于按注释重建；
@@ -1014,7 +1027,7 @@ bool T9Processor::MemorizeEntry(const std::string& text,
         }
         // 不回落到主词库：主 translator 的 enable_user_dict 为 false，写进去也召不回，
         // 只会污染 wanxiang.userdb，还会把真实失败伪装成成功。
-    } else if (!text.empty() && !digits.empty()) {
+    } else if (!was_correction && !text.empty() && !digits.empty()) {
         T9DigitUserDict::Instance().Memorize(digits, text, pinyin);
     }
     // 地面真相诊断：T9LOG 发布包被 T9_ENABLE_VERBOSE_LOG 门控，用
@@ -1068,7 +1081,8 @@ int T9Processor::QueryRimeConsumedDigits(
     const std::string& candidate_text,
     Code* captured_code,
     std::string* captured_text,
-    bool* out_is_t9_user) const {
+    bool* out_is_t9_user,
+    bool* out_is_correction) const {
     // 方案 A：右选消费优先采用 RIME 候选的实际匹配范围。
     // RIME 已通过 schema 的 speller/algebra（含 derive/abbrev 派生规则）
     // 精确计算出候选在输入中的匹配结束位置（Candidate::end()），
@@ -1108,6 +1122,7 @@ int T9Processor::QueryRimeConsumedDigits(
             // T9 用户词识别：候选 type=="t9_user"（历史遗留类型，
             // t9_user_translator 已移除后正常候选不会再命中；防御性保留）。
             if (out_is_t9_user) *out_is_t9_user = (genuine->type() == "t9_user");
+            if (out_is_correction) *out_is_correction = (genuine->type() == kT9CorrectionCandidateType);
             // 顺带捕获 Phrase 的真实码（含声调真相），供调频保留声调。
             if (captured_code || captured_text) {
                 if (auto phrase = As<Phrase>(genuine)) {
@@ -1376,6 +1391,7 @@ void T9Processor::EnterIdle() {
     last_choice_consumed_digits_.reset(); // EnterIdle 也重置分词键/左选临时状态
     // 段模型为回退唯一真相源：清空全部段状态（含 commit_captures_ 调频捕获）。
     undo_model_.Clear();
+    T9CorrectionState::Instance().ClearTaps();
 }
 
 void T9Processor::EnterSelection(const SyllableOption& option,

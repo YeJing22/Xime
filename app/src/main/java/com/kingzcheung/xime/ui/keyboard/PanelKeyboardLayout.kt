@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import com.kingzcheung.xime.settings.KeysConfigHelper
 import com.kingzcheung.xime.settings.PanelLayoutConfig
 import com.kingzcheung.xime.ui.theme.KeyboardThemes
+import com.kingzcheung.xime.ui.theme.glassRim
 import com.kingzcheung.xime.ui.isTablet
 import com.kingzcheung.xime.viewmodel.KeyboardUiState
 import com.kingzcheung.xime.viewmodel.KeyboardViewModel
@@ -401,7 +402,8 @@ private fun ColumnsPanelContent(layout: PanelLayoutConfig, env: QwertyRowEnv, mo
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(3f)
-                        .padding(LocalKeyVisualPadding.current),
+                        .padding(LocalKeyVisualPadding.current)
+                        .glassRim(RoundedCornerShape(LocalKeyCornerRadius.current)),
                 ) {
                     pillarItems.forEachIndexed { itemIdx, item ->
                         Column(modifier = Modifier.fillMaxWidth().weight(1f)) {
@@ -435,6 +437,7 @@ private fun ColumnsPanelContent(layout: PanelLayoutConfig, env: QwertyRowEnv, mo
                         .fillMaxWidth()
                         .weight(3f)
                         .padding(LocalKeyVisualPadding.current)
+                        .glassRim(RoundedCornerShape(LocalKeyCornerRadius.current))
                         .border(
                             LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent),
                             RoundedCornerShape(LocalKeyCornerRadius.current)
@@ -464,6 +467,7 @@ private fun ColumnsPanelContent(layout: PanelLayoutConfig, env: QwertyRowEnv, mo
                         .fillMaxWidth()
                         .weight(3f)
                         .padding(LocalKeyVisualPadding.current)
+                        .glassRim(RoundedCornerShape(LocalKeyCornerRadius.current))
                         .border(
                             LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent),
                             RoundedCornerShape(LocalKeyCornerRadius.current)
@@ -683,8 +687,9 @@ private fun PanelSymbolKey(
         bottomEnd = if (isLast) cornerRadius else 0.dp,
     )
     val density = LocalDensity.current
-    val shadowModifier = remember(shadowEnabled, shadowElevation, shadowShapeRadius, density, backgroundColor) {
-        if (shadowEnabled) {
+    val drawShadow = keyShadowEnabled(shadowEnabled)
+    val shadowModifier = remember(drawShadow, shadowElevation, shadowShapeRadius, density, backgroundColor) {
+        if (drawShadow) {
             val offsetPx = with(density) { shadowElevation.toPx() }
             val cornerPx = with(density) { shadowShapeRadius.toPx() }
             val color = crispShadowColor(backgroundColor)
@@ -703,7 +708,7 @@ private fun PanelSymbolKey(
             .fillMaxWidth()
             .then(shadowModifier)
             .clip(shape)
-            .background(if (isPressed) backgroundColor.copy(alpha = 0.7f) else backgroundColor)
+            .background(glassFillPressed(backgroundColor, isPressed))
             .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = {

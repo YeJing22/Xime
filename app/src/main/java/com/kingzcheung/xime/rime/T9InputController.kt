@@ -308,13 +308,26 @@ class T9InputController(
         )
     }
 
-    fun onDigitPressed(digit: String) {
+    fun onDigitPressed(
+        digit: String,
+        rawOffX: Float = Float.NaN,
+        rawOffY: Float = Float.NaN,
+    ) {
         if (editStateInternal.active && digit.isNotEmpty()) {
             onEditDigitPressed(digit[0])
             return
         }
-        val code = digit[0].code
+        val ch = digit[0]
+        val code = ch.code
+        val (calX, calY) = com.kingzcheung.xime.correction.T9CorrectionPriors.observeAndCalibrate(
+            digit = ch,
+            rawOffX = rawOffX.takeIf { it.isFinite() },
+            rawOffY = rawOffY.takeIf { it.isFinite() },
+        )
         enqueue {
+            if (ch in '2'..'9') {
+                rimeEngine.t9RecordTap(ch, calX, calY, calX.isFinite() && calY.isFinite())
+            }
             rimeEngine.processKey(code, 0)
             // C++ T9Processor 采用异步 flush 模型：processKey 只标记 pending 动作，
             // 必须调用 FlushRimeInput 才能真正触发 set_input → compose。
@@ -396,6 +409,7 @@ class T9InputController(
             onEditBackspace(callback)
             return
         }
+        com.kingzcheung.xime.correction.T9CorrectionPriors.onBackspaceFrom(cachedInput)
         val shouldLaunch = synchronized(deleteCoalesceLock) {
             if (deleteJobActive) {
                 pendingDeleteCount++
@@ -506,6 +520,7 @@ class T9InputController(
     fun clearAll() {
         // 丢弃排队的过期刷新 post，避免清空后被旧状态覆盖
         uiGeneration++
+        com.kingzcheung.xime.correction.T9CorrectionPriors.onAbandonDigits(cachedInput)
         endCodeEdit()
         firstOptions = emptyList()
         leftPanelState = LeftPanelState.IDLE
@@ -578,6 +593,7 @@ class T9InputController(
             rawRimeInput = cachedInput,
         )
         if (!initial.active) return
+        com.kingzcheung.xime.correction.T9CorrectionPriors.onEnterCodeEdit(cachedInput)
         editStateInternal = initial
         codeEditState = initial
         applyEditLeftRailOnMain(initial)

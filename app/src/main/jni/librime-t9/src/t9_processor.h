@@ -216,7 +216,8 @@ private:
         const std::string& candidate_text,
         Code* captured_code = nullptr,
         std::string* captured_text = nullptr,
-        bool* out_is_t9_user = nullptr) const;
+        bool* out_is_t9_user = nullptr,
+        bool* out_is_correction = nullptr) const;
 
     // ════════════════════════════════════════
     // 状态成员（对应 Kotlin T9InputController 的私有字段）
@@ -236,6 +237,8 @@ private:
     char manual_delimiter_ = '\'';                       // 分隔符字符（从 speller.delimiter 读入）
     std::string original_digit_sequence_;
     std::string last_commit_digit_sequence_;
+    // 本次右选是否来自九键纠错候选（MemorizeEntry 消费后清零，禁止把错误数字串写入 t9_digit.userdb）
+    bool last_commit_was_correction_ = false;
     // 本次 FullCommit 右选的调频捕获，跨异步上屏链路存活。
     // SelectCandidate 中同步暂存（避免 undo_model 在 EnterIdle 时被清空，
     // 导致 MemorizeEntry 读到时为空、词典词被误判为场景 B/C）。

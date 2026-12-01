@@ -27,6 +27,7 @@ object SettingsPreferences {
     /** 纠错模型影子模式（只记录"会怎么改"，不改行为，默认关闭）。 */
 
     private const val KEY_CORRECTOR_ENABLED = "corrector_enabled"
+    private const val KEY_T9_CORRECTOR_ENABLED = "t9_corrector_enabled"
 
     /** 模糊拼音选中的规则 id 集合；空集合 = 关闭。 */
     private const val KEY_FUZZY_PINYIN_RULES = "fuzzy_pinyin_rules"
@@ -345,6 +346,15 @@ object SettingsPreferences {
 
     fun setCorrectorEnabled(context: Context, enabled: Boolean) {
         getPrefs(context).edit().putBoolean(KEY_CORRECTOR_ENABLED, enabled).apply()
+    }
+
+    /** 九键智能纠错（独立开关，自动对所有拼音九键方案生效，默认关闭）。 */
+    fun isT9CorrectorEnabled(context: Context): Boolean {
+        return getPrefs(context).getBoolean(KEY_T9_CORRECTOR_ENABLED, false)
+    }
+
+    fun setT9CorrectorEnabled(context: Context, enabled: Boolean) {
+        getPrefs(context).edit().putBoolean(KEY_T9_CORRECTOR_ENABLED, enabled).apply()
     }
 
     /** 模糊拼音规则 id 集合（空集合 = 关闭）。 */

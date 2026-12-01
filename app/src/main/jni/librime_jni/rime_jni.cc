@@ -6,13 +6,16 @@
 #include <rime/dict/reverse_lookup_dictionary.h>
 #include <rime/service.h>
 #include <rime/schema.h>
+#include <rime/context.h>
 #include <rime/dict/db_utils.h>
 #include <rime/dict/table_db.h>
 #include <rime/dict/user_db.h>
 #include <rime/lever/user_dict_manager.h>
 #include "t9_processor.h"
+#include "t9_filter.h"
 #include "t9_patch_utils.h"
 #include "t9_digit_userdict.h"
+#include "t9_correction_translator.h"
 #include <jni.h>
 #include <android/log.h>
 #include <memory>
@@ -698,6 +701,22 @@ public:
         if (!rime || !session_id_)
             return;
         rime->clear_composition(session_id_);
+    }
+
+    void syncCommitHistory(const std::string &latest_text)
+    {
+        if (!rime || !session_id_)
+            return;
+        auto session = rime::Service::instance().GetSession(
+            static_cast<rime::SessionId>(session_id_));
+        if (!session || !session->context())
+            return;
+        auto &history = session->context()->commit_history();
+        history.clear();
+        if (!latest_text.empty())
+        {
+            history.Push(rime::CommitRecord("t9", latest_text));
+        }
     }
 
     bool toggleAsciiMode()
@@ -2291,6 +2310,18 @@ extern "C"
         {
             patch_lines.push_back("  \"t9/enable_date_translator\": true");
         }
+        if (schema_content.find("t9_correction_translator") == std::string::npos &&
+            existing_content.find("t9_correction_translator") == std::string::npos)
+        {
+            patch_lines.push_back("  \"engine/translators/@before 0\": t9_correction_translator");
+        }
+        // 若方案挂载了语法模型 grammar（如万象九键），自动确保开启 contextual_suggestions 唤醒跨句重排
+        if (schema_content.find("grammar") != std::string::npos &&
+            schema_content.find("contextual_suggestions") == std::string::npos &&
+            existing_content.find("contextual_suggestions") == std::string::npos)
+        {
+            patch_lines.push_back("  \"translator/contextual_suggestions\": true");
+        }
 
         // 清理已废弃的 enable_abbrev_recall 产物
         const bool has_derive = existing_content.find("derive/^([a-z])") != std::string::npos;
@@ -3197,6 +3228,91 @@ extern "C"
         g_signal_handler_installed = true;
         LOGI("native crash signal handler installed, log: %s", log_path.c_str());
         env->ReleaseStringUTFChars(user_data_dir, user_dir);
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // T9 九键智能纠错 JNI 接口
+    // ═══════════════════════════════════════════════════════════
+
+    JNIEXPORT void JNICALL
+    Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9SetCorrectionEnabled(
+        JNIEnv *, jobject, jboolean enabled)
+    {
+        rime::T9CorrectionState::Instance().SetEnabled(enabled == JNI_TRUE);
+    }
+
+    JNIEXPORT void JNICALL
+    Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9RecordTap(
+        JNIEnv *, jobject, jint digit, jfloat off_x, jfloat off_y, jboolean has_offset)
+    {
+        rime::T9CorrectionState::Instance().PushTap(
+            static_cast<char>(digit),
+            static_cast<float>(off_x),
+            static_cast<float>(off_y),
+            has_offset == JNI_TRUE);
+    }
+
+    JNIEXPORT void JNICALL
+    Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9ClearTaps(JNIEnv *, jobject)
+    {
+        rime::T9CorrectionState::Instance().ClearTaps();
+    }
+
+    JNIEXPORT void JNICALL
+    Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9SetCorrectionChannelParams(
+        JNIEnv *, jobject, jfloat sigma_x, jfloat sigma_y)
+    {
+        rime::T9CorrectionState::Instance().SetChannelParams(
+            static_cast<float>(sigma_x), static_cast<float>(sigma_y));
+    }
+
+    JNIEXPORT void JNICALL
+    Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9SyncPersonalTypos(
+        JNIEnv *env, jobject, jstring serialized)
+    {
+        if (!serialized)
+        {
+            rime::T9CorrectionState::Instance().SyncPersonalTypos("");
+            return;
+        }
+        const char *s = env->GetStringUTFChars(serialized, nullptr);
+        if (!s)
+            return;
+        rime::T9CorrectionState::Instance().SyncPersonalTypos(std::string(s));
+        env->ReleaseStringUTFChars(serialized, s);
+    }
+
+    JNIEXPORT void JNICALL
+    Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9SyncCommitHistory(
+        JNIEnv *env, jobject, jstring latest_text)
+    {
+        std::string text;
+        if (latest_text)
+        {
+            const char *s = env->GetStringUTFChars(latest_text, nullptr);
+            if (s)
+            {
+                text.assign(s);
+                env->ReleaseStringUTFChars(latest_text, s);
+            }
+        }
+        Rime::Instance().syncCommitHistory(text);
+    }
+
+    JNIEXPORT void JNICALL
+    Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9SetContextPredictions(
+        JNIEnv *env, jobject, jstring newline_separated)
+    {
+        if (!newline_separated)
+        {
+            rime::T9SetContextPredictions("");
+            return;
+        }
+        const char *s = env->GetStringUTFChars(newline_separated, nullptr);
+        if (!s)
+            return;
+        rime::T9SetContextPredictions(std::string(s));
+        env->ReleaseStringUTFChars(newline_separated, s);
     }
 
 } // extern "C"

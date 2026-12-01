@@ -47,6 +47,15 @@ object KeyTapLogger {
     @Volatile
     var keyboardBounds: Rect = Rect(0f, 0f, 0f, 0f)
 
+    /** 最近一次按键在键帽内的归一化偏移（键宽/键高单位），供 T9 等按点击序消费的纠错链路直接读取。 */
+    @Volatile
+    var lastTapOffX: Float = Float.NaN
+        private set
+
+    @Volatile
+    var lastTapOffY: Float = Float.NaN
+        private set
+
     private var logFile: File? = null
     private val seq = AtomicLong(0)
 
@@ -68,6 +77,14 @@ object KeyTapLogger {
         density: Float,
     ) {
         val kb = keyboardBounds
+        val hasButtonGeom = buttonBounds.width > 0f && buttonBounds.height > 0f
+        if (hasButtonGeom) {
+            lastTapOffX = (localX - buttonBounds.width / 2f) / buttonBounds.width
+            lastTapOffY = (localY - buttonBounds.height / 2f) / buttonBounds.height
+        } else {
+            lastTapOffX = Float.NaN
+            lastTapOffY = Float.NaN
+        }
         if (enabled) {
             write("tap") {
                 put("key", key)

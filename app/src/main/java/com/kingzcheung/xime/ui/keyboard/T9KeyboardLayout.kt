@@ -749,7 +749,11 @@ private fun T9KeyboardContent(
             if (tapRebinds) {
                 invokeKeyAction(tap, onKeyPress, callbacks.onCommitText, onGestureAction)
             } else {
-                controller.onDigitPressed(digit)
+                controller.onDigitPressed(
+                    digit = digit,
+                    rawOffX = com.kingzcheung.xime.correction.KeyTapLogger.lastTapOffX,
+                    rawOffY = com.kingzcheung.xime.correction.KeyTapLogger.lastTapOffY,
+                )
             }
         }
         val longPressConfig = binding?.longPress
@@ -1297,6 +1301,7 @@ private fun ResetKey(
             .then(shadowModifier)
             .clip(shape)
             .background(glassFillPressed(backgroundColor, isPressed))
+            .glassRim(shape)
             .border(LocalKeyBorder.current ?: BorderStroke(0.dp, Color.Transparent), shape)
             .pointerInput(Unit) {
                 detectTapGestures(onPress = {

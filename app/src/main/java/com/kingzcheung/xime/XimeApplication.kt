@@ -77,6 +77,9 @@ class XimeApplication : Application(), ImageLoaderFactory {
         // 邻键误触纠错（librime 插件版）：初始化先验推送器
         CorrectionPriors.init(this)
         CorrectionPriors.enabled = SettingsPreferences.isCorrectorEnabled(this)
+        com.kingzcheung.xime.correction.T9CorrectionPriors.init(this)
+        com.kingzcheung.xime.correction.T9CorrectionPriors.enabled =
+            SettingsPreferences.isT9CorrectorEnabled(this)
         // 启动自检：确认生效 schema 里挂上了 correction_translator（写文件日志）
         if (CorrectionPriors.enabled) {
             Thread {
@@ -85,6 +88,10 @@ class XimeApplication : Application(), ImageLoaderFactory {
             }.start()
         }
         AppFonts.initialize(this)
+        // 键盘配置预热：IME 服务启动时通常已装载，避免在 onStartInput 前同步解析 xime.yaml。
+        applicationScope.launch {
+            runCatching { KeysConfigHelper.ensureConfigLoaded(this@XimeApplication) }
+        }
         // 安装元数据（方案包/方案/模型版本）预热：首次访问不在引擎初始化线程上同步读库
         Thread {
             runCatching { InstalledItemStore.warmUp(this) }

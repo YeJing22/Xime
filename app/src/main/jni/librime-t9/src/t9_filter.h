@@ -52,6 +52,19 @@ std::vector<size_t> T9BuildSingleCharPromotionOrder(
     size_t promote_after,
     size_t max_lift = 0);
 
+// 上文预测词同长无冲突提权顺序（纯函数，无 RIME 依赖，可独立单测）。
+// 铁律：仅允许 end >= candidate_ends[0]（不拿短词截断长词）且非纠错候选参与提权；
+// 命中 predicted_words 的候选按预测排名优先提到窗口最前，其余候选保持原相对顺序。
+std::vector<size_t> T9BuildContextPredictionOrder(
+    const std::vector<std::string>& candidate_texts,
+    const std::vector<size_t>& candidate_ends,
+    const std::vector<bool>& is_correction,
+    const std::vector<std::string>& predicted_words);
+
+// 线程安全更新/读取最近一次上文预测词列表（换行分隔文本，空串=清空）
+void T9SetContextPredictions(const std::string& newline_separated);
+std::vector<std::string> T9GetContextPredictions();
+
 #ifndef T9_ALGO_ONLY_BUILD
 // 包装候选，覆盖 preedit() 返回转换后的拼音，
 // 不修改原始候选对象，避免跨 .so 边界的 dynamic_cast 失效问题。
@@ -91,7 +104,8 @@ public:
                    char manual_delim,
                    bool convert_preedit,
                    int single_char_promote_after = 0,
-                   int single_char_promote_max = 0);
+                   int single_char_promote_max = 0,
+                   std::vector<std::string> context_predictions = {});
     bool Next() override;
     an<Candidate> Peek() override { return cand_; }
 
@@ -108,6 +122,8 @@ private:
     // 首音节单字提到窗口头部；窗口外的候选照旧流式供给（不截断候选列表）。
     // 惰性触发——候选栏只消费第一页时零额外开销。
     void MaterializeSuffixForPromotion();
+    void MaterializeContextHead(const std::vector<std::string>& predictions);
+    bool AdvanceFromUnderlying();
     // 首音节单字判定：start==0（输入起点）、code size 1、文本恰为一个汉字
     // 且为 Phrase（词/用户词，排除整句/日期/标点/简拼多字词）。
     bool IsPromotableSingle(const an<Candidate>& cand) const;
@@ -124,6 +140,9 @@ private:
     size_t promote_max_ = 0;               // 最多提升数（0 = 不限制）
     Phase phase_ = Phase::kTailStream;     // promote_after_>0 时构造后为头部流式
     size_t head_served_ = 0;               // 头部已出候选数
+    std::vector<an<Candidate>> head_items_;  // 上文预测重排头部缓存（为空表示未启用）
+    std::vector<size_t> head_order_;
+    size_t head_pos_ = 0;
     std::vector<an<Candidate>> plan_items_;  // 后缀窗口候选（已转换 preedit + 缓存码）
     std::vector<size_t> plan_order_;         // 窗口输出顺序（plan_items_ 下标）
     size_t plan_pos_ = 0;

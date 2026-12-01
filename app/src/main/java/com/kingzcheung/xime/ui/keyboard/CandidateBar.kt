@@ -641,6 +641,13 @@ fun CandidateBar(
                             fontFamily = candidateFontFamily,
                         )
                     } else {
+                        val rawComment = when (val s = state) {
+                            is CandidateBarState.ChineseCandidates -> s.comments.getOrElse(index) { "" }
+                            is CandidateBarState.EnglishCandidates -> s.comments.getOrElse(index) { "" }
+                            else -> ""
+                        }
+                        val isCorrection = rawComment.startsWith('\u001F')
+                        val cleanComment = if (isCorrection) rawComment.substring(1) else rawComment
                         CandidateItem(
                             text = candidate,
                             index = index,
@@ -649,13 +656,8 @@ fun CandidateBar(
                                 { callbacks.onCandidateLongPress(index) }
                             } else null,
                             textColor = visuals.textColor,
-                            comment = if (showComments) {
-                                when (val s = state) {
-                                    is CandidateBarState.ChineseCandidates -> s.comments.getOrElse(index) { "" }
-                                    is CandidateBarState.EnglishCandidates -> s.comments.getOrElse(index) { "" }
-                                    else -> ""
-                                }
-                            } else "",
+                            comment = if (showComments) cleanComment else "",
+                            isCorrection = isCorrection,
                             modifier = Modifier.widthIn(min = candidateCellWidthDp),
                             isSelected = index == 0,
                             accentColor = visuals.accentColor,
@@ -953,6 +955,7 @@ fun CandidateItem(
     onClick: () -> Unit,
     textColor: Color,
     comment: String = "",
+    isCorrection: Boolean = false,
     isSelected: Boolean = false,
     accentColor: Color = Color(0xFF1A73E8),
     selectedTextColor: Color = Color(0xFF1A73E8),
@@ -995,6 +998,19 @@ fun CandidateItem(
             maxLines = 1,
             fontFamily = candidateFontFamily
         )
+        if (isCorrection) {
+            // 九键纠错候选角标：暖红小圆环，紧贴候选词右侧偏上，清晰区分纠错推荐
+            Box(
+                modifier = Modifier
+                    .padding(start = 2.dp, bottom = 8.dp)
+                    .size(6.dp)
+                    .border(
+                        width = 1.4.dp,
+                        color = Color(0xFFE53935),
+                        shape = CircleShape
+                    )
+            )
+        }
         if (comment.isNotEmpty()) {
             Spacer(modifier = Modifier.width(3.dp))
             Text(
@@ -1215,4 +1231,23 @@ private fun Modifier.drawPreeditBubble(
         }
     }
 }
+
+/** 气泡贴在候选栏左上，右缘超界时整体左移；始终位于候选栏上方。 */
+internal fun preeditBubbleOffset(
+    anchorBounds: androidx.compose.ui.unit.IntRect,
+    windowSize: androidx.compose.ui.unit.IntSize,
+    popupContentSize: androidx.compose.ui.unit.IntSize,
+    leftInsetPx: Int,
+    gapPx: Int,
+    screenMarginPx: Int,
+): androidx.compose.ui.unit.IntOffset {
+    val maxX = (windowSize.width - popupContentSize.width - screenMarginPx)
+        .coerceAtLeast(screenMarginPx)
+    val x = (anchorBounds.left + leftInsetPx).coerceIn(screenMarginPx, maxX)
+    return androidx.compose.ui.unit.IntOffset(x = x, y = anchorBounds.top - popupContentSize.height - gapPx)
+}
+
+/** -1/越界表示光标在末尾或非编辑态，不显示竖线；有效偏移原样返回。 */
+internal fun preeditCaretDisplayOffset(caretOffset: Int, textLength: Int): Int? =
+    caretOffset.takeIf { it in 0 until textLength }
 

@@ -395,11 +395,16 @@ object T9PinyinEditLogic {
         }
         val nextSlots = baseSlots.substring(0, s) + opt.label + baseSlots.substring(e)
         val nextEnds = baseEnds + e
+        // 若锁定音节后紧跟手动分词符，光标一并跨过以便直接衔接下一音节的左选
+        var nextCaret = e
+        while (nextCaret < nextSlots.length && nextSlots[nextCaret] == '\'') {
+            nextCaret++
+        }
         return rebuildRenderedState(
             partials = state.partials,
             slots = nextSlots,
             lockedEnds = nextEnds,
-            caret = e,
+            caret = nextCaret,
             selectedPartialIndex = -1,
             commentHint = "",
         )
@@ -614,12 +619,14 @@ object T9PinyinEditLogic {
         }
         offsets[slots.length] = displaySb.length
 
-        // 注意：当槽位边界位于自动分词符处（如 wen|'le'me 的 slot 3）时，
-        // 上方循环把 offsets[3] 写在了 appendAutoSepIfNeeded() 之后（即 `'l` 处 = 4）。
-        // 为保证光标视觉紧贴左侧待删字母（`wen|'le'me` = 3），对非手动分隔符后的音节起点修正到 `'` 之前：
+        // 为保证光标视觉紧贴左侧待删字母（如 wen|'le'me = 3），对非手动分隔符后的音节起点修正到 `'` 之前；
+        // 但若前一个音节已被左栏锁定（s in lockedEnds），光标留在 `'` 之后（如 zen'|le'me = 4），
+        // 明确提示前段已锁定、焦点已自动跳至下一音节。
         for (syl in renderedSyllables) {
             val s = syl.slotStart
-            if (s > 0 && slots[s - 1] != '\'' && offsets[s] > 0 && displaySb[offsets[s] - 1] == '\'') {
+            if (s > 0 && slots[s - 1] != '\'' && s !in lockedEnds &&
+                offsets[s] > 0 && displaySb[offsets[s] - 1] == '\''
+            ) {
                 offsets[s] = offsets[s] - 1
             }
         }
@@ -733,10 +740,20 @@ object T9PinyinEditLogic {
         caret: Int,
     ): Pair<List<T9EditLeftOption>, String?> {
         if (renderedSyllables.isEmpty()) return emptyList<T9EditLeftOption>() to null
-        // 定位光标归属音节（与截图一致：光标在 wen|'le'me 即 slot 3 时归属左侧刚结束的 wen）
-        val targetSyl = renderedSyllables.firstOrNull { caret in (it.slotStart + 1)..it.slotEnd }
-            ?: renderedSyllables.firstOrNull { caret == it.slotStart }
-            ?: renderedSyllables.last()
+        // 定位光标归属音节：
+        // - 若光标正好停在「已左选锁定音节」的末尾且后方还有音节，自动前进到下一个音节（连选体验，无需手滑）；
+        // - 否则归属光标左侧刚结束或正处于内部的音节（如未锁定的 wen|'le'me 归属 wen）。
+        val leftSyl = renderedSyllables.firstOrNull { caret in (it.slotStart + 1)..it.slotEnd }
+        val nextSyl = renderedSyllables.firstOrNull { it.slotStart >= caret }
+        val leftLockedAtEnd = leftSyl != null &&
+            caret == leftSyl.slotEnd &&
+            lockedByStart[leftSyl.slotStart]?.let { it.last + 1 == leftSyl.slotEnd } == true
+        val targetSyl = when {
+            leftLockedAtEnd && nextSyl != null -> nextSyl
+            leftSyl != null -> leftSyl
+            nextSyl != null -> nextSyl
+            else -> renderedSyllables.last()
+        }
 
         val sStart = targetSyl.slotStart
         // 从该音节起点提取可用于首音节匹配的连续数字码（上限 6 位，遇手动分词符或其它锁定段停止）
